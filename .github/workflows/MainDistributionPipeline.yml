@@ -125,6 +125,15 @@ jobs:
             DETACH httpdata;
           "
 
+          # The extension is built in a manylinux (RHEL) image, whose libcurl default CA bundle
+          # (/etc/pki/tls/certs/ca-bundle.crt) does not exist on this Ubuntu runner, so this only
+          # passes if the extension finds the system bundle itself.
+          echo "=== Running HTTPS Tests ==="
+          /tmp/duckdb-cli/duckdb -unsigned -c "
+            LOAD anndata;
+            SELECT COUNT(*) FROM anndata_scan_obs('https://raw.githubusercontent.com/${{ github.repository }}/main/test/data/test_small.h5ad');
+          "
+
           echo "=== All remote access tests passed ==="
 
   # WASM gates: the side-module link (-sSIDE_MODULE=2) does NOT fail on

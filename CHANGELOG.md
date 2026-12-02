@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **HTTPS and S3 reads fail on Debian/Ubuntu/Alpine with the Linux release binaries.**
+  - Cause: libcurl's default CA bundle is fixed at build time. The manylinux (RHEL) build image bakes in
+    `/etc/pki/tls/certs/ca-bundle.crt`, which those distros don't have, and libcurl ignores `SSL_CERT_FILE`.
+  - Fix: if the compiled-in bundle is missing, the extension now uses the first well-known system bundle
+    that exists.
+  - Overrides: `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are honored, with the curl CLI's
+    precedence.
+  - Errors: transport failures (TLS, DNS, timeouts) now report libcurl's error instead of
+    "Failed to open remote file (check URL and credentials)".
+  - CI: Remote Access Tests now read over HTTPS, so this regression is caught.
 - **Non-thread-safe HDF5 builds (Windows, Homebrew's HDF5 on macOS).**
   - **Abort on exit** (#66). DuckDB aborted on every exit after a file had been opened
     (`recursive_mutex lock failed`). `H5FileCache`'s instance outlives the `H5GlobalLock` mutex, and closing its

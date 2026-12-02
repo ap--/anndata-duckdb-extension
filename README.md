@@ -83,6 +83,11 @@ ATTACH 'https://example.com/data/pbmc3k.h5ad' AS remote (TYPE ANNDATA);
 SELECT * FROM remote.obs LIMIT 10;
 ```
 
+HTTPS and S3 requests verify server certificates against the system CA bundle, which the extension
+finds in the usual Linux locations (Debian/Ubuntu, RHEL/Fedora, openSUSE, Alpine). To trust a
+different bundle (for example a corporate proxy CA), set `SSL_CERT_FILE` (or `CURL_CA_BUNDLE`) to a PEM
+file, or `SSL_CERT_DIR` to a hashed certificate directory, before starting DuckDB.
+
 #### S3 Files (Anonymous/Public Buckets)
 
 ```sql

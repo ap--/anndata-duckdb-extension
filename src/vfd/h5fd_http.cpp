@@ -8,6 +8,7 @@
 #include "h5fd_http.hpp"
 #include <curl/curl.h>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
 #include <sstream>
@@ -17,6 +18,9 @@
 #include <unordered_map>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 // C++11 compatibility: make_unique not available until C++14
 // Check both __cplusplus and _MSVC_LANG (MSVC doesn't always set __cplusplus correctly)
@@ -38,17 +42,35 @@ namespace duckdb {
 // Thread-local storage for the last HTTP error from remote file operations
 static thread_local long g_last_http_error_code = 0;
 static thread_local std::string g_last_http_error_url;
+// Set when the request never produced an HTTP status (DNS, TLS, timeout, ...)
+static thread_local std::string g_last_transport_error;
 
 // Clear the last HTTP error
 void ClearLastHttpError() {
 	g_last_http_error_code = 0;
 	g_last_http_error_url.clear();
+	g_last_transport_error.clear();
 }
 
 // Set the last HTTP error
 static void SetLastHttpError(long http_code, const std::string &url) {
 	g_last_http_error_code = http_code;
 	g_last_http_error_url = url;
+}
+
+static void SetLastTransportError(CURLcode code, const char *detail, const std::string &url) {
+	std::string message = curl_easy_strerror(code);
+	if (detail && detail[0] != '\0') {
+		message += ": ";
+		message += detail;
+		while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
+			message.pop_back();
+		}
+	}
+	if (code == CURLE_SSL_CACERT_BADFILE || code == CURLE_PEER_FAILED_VERIFICATION) {
+		message += " (set SSL_CERT_FILE to a PEM bundle of trusted CA certificates)";
+	}
+	g_last_transport_error = message + ": " + url;
 }
 
 // Get user-friendly error message for HTTP status codes
@@ -106,7 +128,7 @@ std::string GetHttpErrorMessage(long http_code, const std::string &url) {
 // Get the last HTTP error as a user-friendly message (returns empty string if no error)
 std::string GetLastHttpErrorMessage() {
 	if (g_last_http_error_code == 0) {
-		return "";
+		return g_last_transport_error;
 	}
 	return GetHttpErrorMessage(g_last_http_error_code, g_last_http_error_url);
 }
@@ -114,6 +136,102 @@ std::string GetLastHttpErrorMessage() {
 // Get the last HTTP error code (returns 0 if no error)
 long GetLastHttpErrorCode() {
 	return g_last_http_error_code;
+}
+
+//===--------------------------------------------------------------------===//
+// TLS Trust Store
+//===--------------------------------------------------------------------===//
+
+// libcurl's default CA bundle is whatever path existed on the machine that built it. The Linux release binaries
+// are built in a manylinux (RHEL) image, so the default is /etc/pki/tls/certs/ca-bundle.crt, which Debian, Ubuntu
+// and Alpine do not have - every HTTPS request then fails before it is sent. libcurl ignores SSL_CERT_FILE, so
+// resolve the trust store here instead.
+struct CaConfig {
+	bool set_bundle = false; // false: keep libcurl's default CURLOPT_CAINFO
+	std::string bundle;      // with set_bundle, empty means "no bundle file" (certificate directory only)
+	std::string dir;         // empty: keep libcurl's default CURLOPT_CAPATH
+};
+
+#ifndef _WIN32
+static std::string GetEnvString(const char *name) {
+	const char *value = std::getenv(name);
+	return value ? std::string(value) : std::string();
+}
+
+static bool PathExists(const char *path) {
+	struct stat info;
+	return path && path[0] != '\0' && stat(path, &info) == 0;
+}
+
+static CaConfig ResolveCaConfig() {
+	CaConfig config;
+
+	// Explicit configuration wins, with the precedence of the curl command-line tool
+	std::string env_bundle = GetEnvString("CURL_CA_BUNDLE");
+	if (env_bundle.empty()) {
+		env_bundle = GetEnvString("SSL_CERT_FILE");
+		config.dir = GetEnvString("SSL_CERT_DIR");
+	}
+	if (!env_bundle.empty()) {
+		config.set_bundle = true;
+		config.bundle = env_bundle;
+		return config;
+	}
+
+#if LIBCURL_VERSION_NUM >= 0x075400 // CURLINFO_CAINFO / CURLINFO_CAPATH: 7.84.0
+	CURL *curl = curl_easy_init();
+	if (!curl) {
+		return config;
+	}
+	char *default_bundle = nullptr;
+	char *default_dir = nullptr;
+	curl_easy_getinfo(curl, CURLINFO_CAINFO, &default_bundle);
+	curl_easy_getinfo(curl, CURLINFO_CAPATH, &default_dir);
+	bool default_bundle_missing = default_bundle && !PathExists(default_bundle);
+	bool have_dir = !config.dir.empty() || PathExists(default_dir);
+	curl_easy_cleanup(curl);
+	if (!default_bundle_missing) {
+		return config;
+	}
+
+	// Same candidates (and order) as Go's crypto/x509 root_linux.go
+	static const char *const CA_BUNDLE_CANDIDATES[] = {
+	    "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Gentoo, Arch
+	    "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL 6
+	    "/etc/ssl/ca-bundle.pem",                            // openSUSE
+	    "/etc/pki/tls/cacert.pem",                           // OpenELEC
+	    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS, RHEL 7+
+	    "/etc/ssl/cert.pem",                                 // Alpine, macOS, FreeBSD
+	};
+	for (const char *candidate : CA_BUNDLE_CANDIDATES) {
+		if (PathExists(candidate)) {
+			config.set_bundle = true;
+			config.bundle = candidate;
+			return config;
+		}
+	}
+	// No bundle anywhere: drop the missing default so a certificate directory can still be used
+	if (have_dir) {
+		config.set_bundle = true;
+	}
+#endif
+	return config;
+}
+#endif
+
+// Resolved once per process; on Windows libcurl uses the system certificate store (Schannel)
+static void ApplyCaConfig(CURL *curl) {
+#ifndef _WIN32
+	static const CaConfig config = ResolveCaConfig();
+	if (config.set_bundle) {
+		curl_easy_setopt(curl, CURLOPT_CAINFO, config.bundle.empty() ? nullptr : config.bundle.c_str());
+	}
+	if (!config.dir.empty()) {
+		curl_easy_setopt(curl, CURLOPT_CAPATH, config.dir.c_str());
+	}
+#else
+	(void)curl;
+#endif
 }
 
 //===--------------------------------------------------------------------===//
@@ -393,6 +511,8 @@ public:
 		if (!curl_) {
 			throw std::runtime_error("Failed to initialize CURL");
 		}
+		error_buffer_[0] = '\0';
+		curl_easy_setopt(curl_, CURLOPT_ERRORBUFFER, error_buffer_);
 	}
 
 	~HttpClient() {
@@ -422,6 +542,7 @@ public:
 		// SSL options
 		curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 1L);
 		curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 2L);
+		ApplyCaConfig(curl_);
 
 		// For S3 with credentials, we need to add auth headers to HEAD request too
 		struct curl_slist *headers = nullptr;
@@ -431,6 +552,7 @@ public:
 		}
 
 		// Perform HEAD request to get file size
+		error_buffer_[0] = '\0';
 		CURLcode res = curl_easy_perform(curl_);
 
 		if (headers) {
@@ -439,6 +561,7 @@ public:
 		}
 
 		if (res != CURLE_OK) {
+			SetLastTransportError(res, error_buffer_, url_);
 			return false;
 		}
 
@@ -468,8 +591,10 @@ public:
 					curl_easy_setopt(curl_, CURLOPT_URL, url_.c_str());
 
 					// Retry the HEAD request
+					error_buffer_[0] = '\0';
 					res = curl_easy_perform(curl_);
 					if (res != CURLE_OK) {
+						SetLastTransportError(res, error_buffer_, url_);
 						return false;
 					}
 
@@ -508,12 +633,14 @@ public:
 			curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &dummy_buffer);
 
 			// HeaderCallback is still set and will parse Content-Range
+			error_buffer_[0] = '\0';
 			res = curl_easy_perform(curl_);
 
 			// Clear range for future requests
 			curl_easy_setopt(curl_, CURLOPT_RANGE, nullptr);
 
 			if (res != CURLE_OK) {
+				SetLastTransportError(res, error_buffer_, url_);
 				return false;
 			}
 
@@ -877,6 +1004,7 @@ private:
 	}
 
 	CURL *curl_;
+	char error_buffer_[CURL_ERROR_SIZE];
 	std::string url_;
 	H5FD_http_fapl_t config_;
 	uint64_t file_size_;

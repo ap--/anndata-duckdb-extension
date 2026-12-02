@@ -502,6 +502,15 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 
 1. **Credentials**: Never log or expose S3 credentials
 2. **HTTPS**: Verify SSL certificates by default
+   - CA bundle: libcurl's compiled-in default is the build machine's path (the manylinux release
+     images bake in RHEL's `/etc/pki/tls/certs/ca-bundle.crt`), so it is only used if it exists.
+   - Otherwise the first existing well-known bundle is used: Debian/Ubuntu, RHEL/Fedora, openSUSE,
+     Alpine (`ResolveCaConfig` in `src/vfd/h5fd_http.cpp`).
+   - `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` override this, with the curl CLI's
+     precedence. They are read once per process; libcurl itself ignores them.
+   - Windows uses the system store (Schannel) and is unaffected.
+   - TLS and other transport failures are reported with libcurl's error text instead of the generic
+     "check URL and credentials" message.
 3. **Redirects**: Warn on cross-domain redirects
 4. **Timeouts**: Prevent hanging on slow/unresponsive servers
 
