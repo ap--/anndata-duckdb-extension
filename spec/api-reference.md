@@ -107,6 +107,19 @@ Optional var_column parameter specifies which var column to use for gene column 
 
 In intersection mode, only genes present in ALL files are included. In union mode, all genes are included with NULL for files that don't have a given gene. Projection pushdown is supported for efficient column selection.
 
+#### anndata_scan_x_long
+```sql
+SELECT * FROM anndata_scan_x_long('path' [, matrix := 'X'] [, obs_idx := [0, 5, 7]]);
+```
+Returns an expression matrix in long form: one row per nonzero entry, (obs_idx, var_idx, value), plus `_file_name` for a glob. `value` keeps the stored type (FLOAT for float32 counts). Design: [long-form-x-spec.md](long-form-x-spec.md).
+
+**Parameters:**
+- `path`: File path, URL or glob pattern
+- `matrix` (named, optional): `'X'` (default), `'raw'` (raw/X) or `'layers/<name>'`
+- `obs_idx` (named, optional): rows to read within each file. A NULL list reads no rows, like an empty one.
+
+WHERE filters on `obs_idx` (=, <, >, BETWEEN, IN with constants) also limit the rows read; `EXPLAIN` shows them as `Rows Read`. To select cells by obs metadata, collect their indices into a variable: `SET VARIABLE c = (SELECT list(obs_idx) FROM anndata_scan_obs('path') WHERE ...)`, then pass `obs_idx := getvariable('c')`.
+
 #### anndata_scan_obsm / anndata_scan_varm
 ```sql
 SELECT * FROM anndata_scan_obsm('path', 'matrix_name' [, schema_mode := 'intersection']);

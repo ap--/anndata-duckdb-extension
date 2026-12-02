@@ -7,14 +7,14 @@ require anndata
 # An agent connected to the database can only learn what the extension offers by querying duckdb_functions(), so
 # every overload needs a description, an example, categories and real parameter names (not col0, col1, ...).
 
-# 2 scalar functions and 21 table function overloads
+# 2 scalar functions and 23 table function overloads
 query II
 SELECT function_type, count(*) FROM duckdb_functions()
 WHERE function_name LIKE 'anndata%'
 GROUP BY function_type ORDER BY function_type;
 ----
 scalar	2
-table	21
+table	23
 
 # No overload is missing its description (this also catches a description that fails to match its overload)
 query I
@@ -71,6 +71,13 @@ SELECT parameters FROM duckdb_functions() WHERE function_name = 'anndata_info' O
 ----
 [path]
 [path, var_name_column, var_id_column]
+
+# The obs_idx overload is separate (rather than an optional obs_idx) so that a NULL list can select no cells
+query T
+SELECT parameters FROM duckdb_functions() WHERE function_name = 'anndata_scan_x_long' ORDER BY len(parameters);
+----
+[path, matrix]
+[path, matrix, obs_idx]
 
 # The functions that used to report col0, col1
 query TT

@@ -502,8 +502,31 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 
 1. **Credentials**: Never log or expose S3 credentials
 2. **HTTPS**: Verify SSL certificates by default
+   - CA bundle: libcurl's compiled-in default is the build machine's path (the manylinux release
+     images bake in RHEL's `/etc/pki/tls/certs/ca-bundle.crt`), so it is only used if it exists.
+   - Otherwise the first existing well-known bundle is used: Debian/Ubuntu, RHEL/Fedora, openSUSE,
+     Alpine (`ResolveCaConfig` in `src/vfd/h5fd_http.cpp`).
+   - `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` override this, with the curl CLI's
+     precedence. They are read once per process; libcurl itself ignores them.
+   - Windows uses the system store (Schannel) and is unaffected.
+   - TLS and other transport failures are reported with libcurl's error text instead of the generic
+     "check URL and credentials" message.
 3. **Redirects**: Warn on cross-domain redirects
 4. **Timeouts**: Prevent hanging on slow/unresponsive servers
+
+## Read-Ahead
+
+The VFD caches 1 MB blocks (64 MB per open file).
+
+- **Sequential read-ahead.** A miss that starts exactly where one of the last four miss streams ended doubles
+  that stream's window, up to 8 blocks. The window is fetched with up to 8 concurrent requests (curl multi,
+  connections reused).
+- **Why.** HDF5 reads chunked datasets, and their chunk-index B-tree, as many small reads at increasing
+  offsets; one block per round trip had capped throughput at `block size / latency`.
+- **Scattered misses** stay single blocks.
+- **At open,** the 16 MB prefetch is fetched concurrently too.
+
+Measurements are in [long-form-x-spec.md](long-form-x-spec.md#remote-reads).
 
 ## Future Enhancements
 

@@ -7,7 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`anndata_scan_x_long(path [, matrix] [, obs_idx])`: expression matrices in long form**, one row per nonzero
+  entry (`obs_idx`, `var_idx`, `value` in the stored type).
+  - Reads X, `raw` (raw/X) or `layers/<name>`, from CSR, CSC or dense storage, and globs (`_file_name`).
+  - `obs_idx := [...]` reads only those cells. For CSR, only their rows are read: rows are merged into ~512K-element
+    reads across small gaps, with one hyperslab read per array, not two reads per row.
+  - `obs_idx := NULL` reads nothing, so `list()` over zero matching cells cannot turn into a full read.
+  - Cells chosen by obs metadata go through `SET VARIABLE ... = (SELECT list(obs_idx) ...)` and
+    `getvariable()`.
+  - WHERE filters on `obs_idx` with constants also narrow the read; `EXPLAIN` shows them as `Rows Read`.
+  - Parallel scan that keeps file order.
+  - Design and measurements: `spec/long-form-x-spec.md`.
+
 ### Changed
+- **Remote reads fetch sequential data concurrently.** The HTTP VFD fetched one 1 MB block per round trip.
+  - It now detects sequential miss streams and fetches a growing window of up to 8 blocks with concurrent
+    requests. The 16 MB prefetch at open is concurrent too.
+  - A 54M-entry census `raw/X` scan went from 20 s to 11 s on a 100 ms / 50 MB/s link, and from 5.1 s to 3.2 s
+    on a 20 ms / 300 MB/s link.
+- **Built against DuckDB v2.0.1** (#63, #60). Builds of this version load only in DuckDB v2.0.1.
+  - `duckdb` submodule → `v2.0.1` (`8d78114e`, the commit community-extensions builds).
+  - `extension-ci-tools` submodule → `v2.0-cyanoptera` head (`c551a04`), which carries the new test runner.
+  - Every `duckdb_version:` / artifact-name / CLI-download / extension-path / `git checkout` reference in
+    `MainDistributionPipeline.yml` moves to v2.0.1.
+  - duckdb-wasm moves to `1.33.1-dev127.0`, the first published builds that carry v2.0.1: `test/wasm`
+    (package.json and lock), the demo page and its deploy path.
+  - #60's other row (`excluded_platforms`) needs the community-extensions descriptor updated; nothing to change
+    here.
+  - The `main-distribution` failure (#67) is not an API break: the extension compiles against `duckdb/main`. The
+    test step fails because extension-ci-tools@main's new test runner stamps its own `test` extension with
+    `main` while the DuckDB binary reports `vmain`. That needs a fix in extension-ci-tools.
 - **CI uses the same toolchain as duckdb/community-extensions.**
   - Change: `MainDistributionPipeline.yml` (both `uses:` lines and `ci_tools_version`) and the
     `extension-ci-tools` submodule move from `main` to `v2.0-cyanoptera`, the branch hardcoded in
@@ -26,6 +56,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **HTTPS and S3 reads fail on Debian/Ubuntu/Alpine with the Linux release binaries.**
+  - Cause: libcurl's default CA bundle is fixed at build time. The manylinux (RHEL) build image bakes in
+    `/etc/pki/tls/certs/ca-bundle.crt`, which those distros don't have, and libcurl ignores `SSL_CERT_FILE`.
+  - Fix: if the compiled-in bundle is missing, the extension now uses the first well-known system bundle
+    that exists.
+  - Overrides: `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are honored, with the curl CLI's
+    precedence.
+  - Errors: transport failures (TLS, DNS, timeouts) now report libcurl's error instead of
+    "Failed to open remote file (check URL and credentials)".
+  - CI: Remote Access Tests now read over HTTPS, so this regression is caught.
+- **Non-thread-safe HDF5 builds (Windows, Homebrew's HDF5 on macOS).**
+  - **Abort on exit** (#66). DuckDB aborted on every exit after a file had been opened
+    (`recursive_mutex lock failed`). `H5FileCache`'s instance outlives the `H5GlobalLock` mutex, and closing its
+    cached files at exit locks it. The mutex is now never destroyed.
+  - **Crash in parallel scans.** `HasRawData()` (called by `anndata_info` and the raw scanners) and
+    `ReadSparseXMatrixCSR/CSC()` called HDF5 without `H5GlobalLock`. In a UNION of two `anndata_info` scans this
+    corrupted HDF5's state and crashed the other scan: `anndata_union.test` failed ~7% of runs. It now passes
+    60/60.
 - **S3 deploy (#56):** `osx_amd64` removed from the deploy matrix (extension-ci-tools does not build it
   for v2.0.0), and `fail-fast` disabled.
   - What went wrong in v0.16.0: the missing `osx_amd64` artifact failed one deploy job, which cancelled

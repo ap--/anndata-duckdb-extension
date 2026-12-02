@@ -12,7 +12,7 @@
 namespace duckdb {
 
 // Helper function to create H5ReaderMultithreaded with S3 credentials if available
-static unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const string &file_path) {
+unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const string &file_path) {
 	H5FileCache::RemoteConfig config;
 	if (GetS3ConfigFromSecrets(context, file_path, config)) {
 		return make_uniq<H5ReaderMultithreaded>(file_path, &config);
@@ -2985,6 +2985,30 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		         "Scan the expression matrix X in wide form like anndata_scan_x(path), but name the gene columns "
 		         "from the var column var_name_column (for example 'gene_symbols') instead of the var index.",
 		         "SELECT * FROM anndata_scan_x('data.h5ad', 'gene_symbols');");
+		docs.Register(loader);
+	}
+
+	// anndata_scan_x_long: X, raw/X or a layer in long form (anndata_x_long.cpp)
+	{
+		DocumentedTableFunction docs({"anndata", "expression"});
+		auto x_long_func = GetAnndataScanXLongFunction(false);
+		docs.Add(x_long_func, {"path"},
+		         "Scan an expression matrix in long form: one row per nonzero entry with obs_idx, var_idx (0-based, "
+		         "as in anndata_scan_obs / anndata_scan_var) and value in the stored type (FLOAT for float32 "
+		         "counts). Zeros, stored or not, are omitted. matrix selects X (default), 'raw' (raw/X) or "
+		         "'layers/<name>'. WHERE filters on obs_idx (=, <, >, BETWEEN, IN with constants) limit what is "
+		         "read; a CSR matrix then reads only those rows. Scans in parallel. A glob adds a _file_name "
+		         "column.",
+		         "SELECT obs_idx, var_idx, value FROM anndata_scan_x_long('data.h5ad', matrix := 'raw');");
+
+		auto x_long_rows_func = GetAnndataScanXLongFunction(true);
+		docs.Add(x_long_rows_func, {"path"},
+		         "Scan an expression matrix in long form like anndata_scan_x_long(path), reading only the cells "
+		         "listed in obs_idx (0-based rows of each file; order and duplicates do not matter). A NULL list "
+		         "reads no cells, like an empty one. To select cells by their metadata, collect them first: SET "
+		         "VARIABLE cells = (SELECT list(obs_idx) FROM anndata_scan_obs(path) WHERE ...), then pass "
+		         "obs_idx := getvariable('cells').",
+		         "SELECT obs_idx, var_idx, value FROM anndata_scan_x_long('data.h5ad', obs_idx := [0, 5, 7]);");
 		docs.Register(loader);
 	}
 
