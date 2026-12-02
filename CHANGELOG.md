@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Built against DuckDB v2.0.1** (#63, #60). Builds of this version load only in DuckDB v2.0.1.
+  - `duckdb` submodule → `v2.0.1` (`8d78114e`, the commit community-extensions builds).
+  - `extension-ci-tools` submodule → `v2.0-cyanoptera` head (`c551a04`), which carries the new test runner.
+  - Every `duckdb_version:` / artifact-name / CLI-download / extension-path / `git checkout` reference in
+    `MainDistributionPipeline.yml` moves to v2.0.1.
+  - duckdb-wasm moves to `1.33.1-dev127.0`, the first published builds that carry v2.0.1: `test/wasm`
+    (package.json and lock), the demo page and its deploy path.
+  - #60's other row (`excluded_platforms`) needs the community-extensions descriptor updated; nothing to change
+    here.
+  - The `main-distribution` failure (#67) is not an API break: the extension compiles against `duckdb/main`. The
+    test step fails because extension-ci-tools@main's new test runner stamps its own `test` extension with
+    `main` while the DuckDB binary reports `vmain`. That needs a fix in extension-ci-tools.
 - **CI uses the same toolchain as duckdb/community-extensions.**
   - Change: `MainDistributionPipeline.yml` (both `uses:` lines and `ci_tools_version`) and the
     `extension-ci-tools` submodule move from `main` to `v2.0-cyanoptera`, the branch hardcoded in
