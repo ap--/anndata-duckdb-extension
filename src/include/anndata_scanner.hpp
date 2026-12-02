@@ -14,6 +14,12 @@ namespace duckdb {
 // Forward declaration
 class H5ReaderMultithreaded;
 
+// Opens path (local, http(s):// or s3://), with S3 credentials from the secret manager when there are any
+unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const string &file_path);
+
+// anndata_scan_x_long (anndata_x_long.cpp); one overload without and one with the obs_idx parameter
+TableFunction GetAnndataScanXLongFunction(bool with_obs_idx);
+
 class AnndataScanner {
 public:
 	// Table function for scanning .obs table

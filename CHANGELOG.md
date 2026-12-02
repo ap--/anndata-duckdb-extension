@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`anndata_scan_x_long(path [, matrix] [, obs_idx])`: expression matrices in long form**, one row per nonzero
+  entry (`obs_idx`, `var_idx`, `value` in the stored type).
+  - Reads X, `raw` (raw/X) or `layers/<name>`, from CSR, CSC or dense storage, and globs (`_file_name`).
+  - `obs_idx := [...]` reads only those cells. For CSR, only their rows are read: rows are merged into ~512K-element
+    reads across small gaps, with one hyperslab read per array, not two reads per row.
+  - `obs_idx := NULL` reads nothing, so `list()` over zero matching cells cannot turn into a full read.
+  - Cells chosen by obs metadata go through `SET VARIABLE ... = (SELECT list(obs_idx) ...)` and
+    `getvariable()`.
+  - WHERE filters on `obs_idx` with constants also narrow the read; `EXPLAIN` shows them as `Rows Read`.
+  - Parallel scan that keeps file order.
+  - Design and measurements: `spec/long-form-x-spec.md`.
+
 ### Changed
+- **Remote reads fetch sequential data concurrently.** The HTTP VFD fetched one 1 MB block per round trip.
+  - It now detects sequential miss streams and fetches a growing window of up to 8 blocks with concurrent
+    requests. The 16 MB prefetch at open is concurrent too.
+  - A 54M-entry census `raw/X` scan went from 20 s to 11 s on a 100 ms / 50 MB/s link, and from 5.1 s to 3.2 s
+    on a 20 ms / 300 MB/s link.
 - **Built against DuckDB v2.0.1** (#63, #60). Builds of this version load only in DuckDB v2.0.1.
   - `duckdb` submodule → `v2.0.1` (`8d78114e`, the commit community-extensions builds).
   - `extension-ci-tools` submodule → `v2.0-cyanoptera` head (`c551a04`), which carries the new test runner.

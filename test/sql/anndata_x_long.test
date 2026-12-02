@@ -1,0 +1,248 @@
+# name: test/sql/anndata_x_long.test
+# description: anndata_scan_x_long - expression matrices in long form with row selection
+# group: [sql]
+
+require anndata
+
+# Every storage format and value type returns exactly the nonzero entries of the wide scan
+# (wide columns unpivoted and mapped to var_idx through var._index)
+
+# CSR float64
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_sparse.h5ad')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_x('test/data/test_sparse.h5ad') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_var('test/data/test_sparse.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+# CSC float64
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_sparse_csc.h5ad')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_x('test/data/test_sparse_csc.h5ad') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_var('test/data/test_sparse_csc.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+# Dense float64
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_small.h5ad')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_x('test/data/test_small.h5ad') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_var('test/data/test_small.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+# raw/X (CSR float32)
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_raw.h5ad', matrix := 'raw')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_raw_x('test/data/test_raw.h5ad') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_raw_var('test/data/test_raw.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+# Layers: CSC int32, CSR int64, dense float64
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := 'layers/binary')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_layers('test/data/test_layers.h5ad', 'binary') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_var('test/data/test_layers.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := 'layers/raw_counts')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_layers('test/data/test_layers.h5ad', 'raw_counts') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_var('test/data/test_layers.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+query I
+WITH long AS (SELECT obs_idx, var_idx, value::DOUBLE AS v FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := '/layers/scaled')),
+wide AS (SELECT w.obs_idx, var.var_idx, w.v FROM (UNPIVOT anndata_scan_layers('test/data/test_layers.h5ad', 'scaled') ON COLUMNS(* EXCLUDE (obs_idx)) INTO NAME gene VALUE v) w JOIN anndata_scan_var('test/data/test_layers.h5ad') var ON var._index = w.gene WHERE w.v <> 0)
+SELECT (SELECT count(*) FROM long) = (SELECT count(*) FROM wide) AND NOT EXISTS (SELECT * FROM long EXCEPT SELECT * FROM wide) AND NOT EXISTS (SELECT * FROM wide EXCEPT SELECT * FROM long);
+----
+true
+
+# value keeps the stored type
+query IIIII
+SELECT
+  (SELECT typeof(value) FROM anndata_scan_x_long('test/data/test_comprehensive.h5ad') LIMIT 1),
+  (SELECT typeof(value) FROM anndata_scan_x_long('test/data/test_small.h5ad') LIMIT 1),
+  (SELECT typeof(value) FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := 'layers/binary') LIMIT 1),
+  (SELECT typeof(value) FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := 'layers/raw_counts') LIMIT 1),
+  (SELECT typeof(value) FROM anndata_scan_x_long('test/data/test_nullable.h5ad', matrix := 'layers/counts_u32') LIMIT 1);
+----
+FLOAT	DOUBLE	INTEGER	BIGINT	UINTEGER
+
+# test_large_sparse.h5ad (test/python/create_test_large_sparse.py): 3000 x 400 CSR with 600,000 stored entries,
+# more than one read unit. Row r stores the columns of the same parity with value ((r * 31 + c * 17) % 97) + 1,
+# plus 30 explicitly stored zeros (one in every 100th row), which are skipped.
+query IIII
+SELECT count(*), count(*) FILTER ((obs_idx + var_idx) % 2 <> 0), count(*) FILTER (value <> (obs_idx * 31 + var_idx * 17) % 97 + 1), count(DISTINCT obs_idx)
+FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad');
+----
+599970	0	0	3000
+
+# The CSC copy of the same matrix
+query II
+SELECT count(*), sum(value) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := 'layers/counts_csc');
+----
+599970	29398449.0
+
+# The same result single- and multi-threaded
+statement ok
+SET threads = 1;
+
+query II
+SELECT sum(value), sum(obs_idx * 400 + var_idx) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad');
+----
+29398449.0	359982295700
+
+statement ok
+SET threads = 8;
+
+query II
+SELECT sum(value), sum(obs_idx * 400 + var_idx) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad');
+----
+29398449.0	359982295700
+
+# Parallel units keep the file order (row-major for CSR)
+statement ok
+CREATE TABLE ordered AS SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad');
+
+query I
+SELECT count(*) FROM (SELECT obs_idx * 400 + var_idx AS k, lag(obs_idx * 400 + var_idx) OVER (ORDER BY rowid) AS prev FROM ordered) WHERE k <= prev;
+----
+0
+
+# obs_idx := reads only the listed cells (in any order, duplicates ignored); 1000 holds a stored zero
+query III
+SELECT count(*), count(DISTINCT obs_idx), list(DISTINCT obs_idx ORDER BY obs_idx)
+FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [2999, 5, 1000, 1001, 5]);
+----
+799	4	[5, 1000, 1001, 2999]
+
+# Listed rows far apart (separate reads: >64K elements between them) and close together (one read across the gap)
+# come back whole; compared against the materialized full scan
+query II
+SELECT count(*), sum(value) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [3, 503, 1003, 1005, 1503, 2003, 2503]);
+----
+1400	68547.0
+
+query II
+SELECT count(*), sum(value) FROM ordered WHERE obs_idx IN (3, 503, 1003, 1005, 1503, 2003, 2503);
+----
+1400	68547.0
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := []);
+----
+0
+
+# NULL selects no cells, so list() over zero matching cells reads nothing rather than everything
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := NULL);
+----
+0
+
+# Cells selected by obs metadata through a variable
+statement ok
+SET VARIABLE no_cells = (SELECT list(obs_idx) FROM anndata_scan_obs('test/data/test_large_sparse.h5ad') WHERE obs_idx < 0);
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('no_cells'));
+----
+0
+
+statement ok
+SET VARIABLE some_cells = (SELECT list(obs_idx) FROM anndata_scan_obs('test/data/test_large_sparse.h5ad') WHERE _index IN ('cell_5', 'cell_1000'));
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('some_cells'));
+----
+399
+
+# CSC and dense matrices take obs_idx too
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := 'layers/counts_csc', obs_idx := [5, 1000, 1001, 2999]);
+----
+799
+
+query I
+SELECT (SELECT count(*) FROM anndata_scan_x_long('test/data/test_small.h5ad', obs_idx := [0, 50, 99]))
+     = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_small.h5ad') WHERE obs_idx IN (0, 50, 99));
+----
+true
+
+# WHERE filters on obs_idx narrow the read (EXPLAIN shows the rows read) and are still applied exactly
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (5, 1000, 1001, 2999);
+----
+799
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad') WHERE obs_idx BETWEEN 10 AND 19;
+----
+2000
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (5, 1000, 7) AND obs_idx >= 6 AND value > 3;
+----
+387
+
+query II
+EXPLAIN SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (5, 1000, 7) AND obs_idx >= 6;
+----
+physical_plan	<REGEX>:.*Rows Read.*at most 3 listed in \[6, end\).*
+
+query II
+EXPLAIN SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad') WHERE obs_idx < 100 AND obs_idx > 9;
+----
+physical_plan	<REGEX>:.*Rows Read.*all in \[10, 100\).*
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [5, 1000, 1001]) WHERE obs_idx IN (1000, 1001, 2999);
+----
+399
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad') WHERE obs_idx < -1 OR obs_idx > 5000;
+----
+0
+
+# Globs: _file_name, and obs_idx counts within each file
+query III
+SELECT _file_name, count(*), max(obs_idx) FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := [0, 19]) GROUP BY ALL ORDER BY 1;
+----
+test/data/wildcard_sample1.h5ad	5	19
+test/data/wildcard_sample2.h5ad	3	19
+test/data/wildcard_sample3.h5ad	2	19
+
+query II
+SELECT count(*), count(DISTINCT _file_name) FROM anndata_scan_x_long('test/data/wildcard_uns_*.h5ad');
+----
+64	5
+
+# Errors
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := 'binary');
+----
+Invalid matrix 'binary': use 'X', 'raw' (raw/X) or 'layers/<name>'
+
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/test_layers.h5ad', matrix := 'layers/nope');
+----
+Matrix '/layers/nope' not found
+
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/test_small.h5ad', matrix := 'raw');
+----
+Matrix '/raw/X' not found
+
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/test_small.h5ad', obs_idx := [99, 100]);
+----
+obs_idx 100 is out of range: test/data/test_small.h5ad has 100 cells
+
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/test_small.h5ad', obs_idx := [-1]);
+----
+obs_idx must not be negative

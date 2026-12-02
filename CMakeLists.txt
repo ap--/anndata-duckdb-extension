@@ -160,6 +160,8 @@ set(EXTENSION_SOURCES
     src/anndata_extension.cpp
     src/anndata_scanner.cpp
     src/anndata_storage.cpp
+    src/anndata_x_long.cpp
+    src/h5_matrix_layout.cpp
     src/h5_reader_multithreaded.cpp
     src/glob_handler.cpp
     src/schema_harmonizer.cpp

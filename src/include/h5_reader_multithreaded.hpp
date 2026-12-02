@@ -220,6 +220,34 @@ public:
 	void ReadVarpMatrix(const std::string &key, Vector &row_result, Vector &col_result, Vector &value_result,
 	                    idx_t offset, idx_t count);
 
+	// Storage of an expression matrix (X, raw/X or a layer), for reading contiguous element ranges of it
+	// (anndata_scan_x_long). CSR elements run row by row, CSC elements column by column, and a dense
+	// matrix is treated as row-major with element (r, c) at r * n_var + c.
+	struct MatrixLayout {
+		enum class Format : uint8_t { CSR, CSC, DENSE };
+		Format format = Format::DENSE;
+		std::string path; // HDF5 path of the group (sparse) or dataset (dense)
+		idx_t n_obs = 0;
+		idx_t n_var = 0;
+		// Stored elements: nonzeros (and explicit zeros) of a sparse matrix, n_obs * n_var of a dense one
+		idx_t n_elements = 0;
+		// Type the values are read as. Starts as the stored type (FLOAT, DOUBLE, INTEGER, BIGINT,
+		// UINTEGER or UBIGINT); a caller may widen it and HDF5 converts while reading.
+		LogicalType value_type = LogicalType::DOUBLE;
+	};
+	MatrixLayout GetMatrixLayout(const std::string &path);
+
+	// indptr[start, start + count) of a sparse matrix, as int64
+	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result);
+
+	// Elements [lo, hi) of a sparse matrix: their column (CSR) or row (CSC) indices, and their values as
+	// layout.value_type (values holds hi - lo values of that type)
+	void ReadSparseElements(const MatrixLayout &layout, idx_t lo, idx_t hi, std::vector<int64_t> &indices,
+	                        std::vector<data_t> &values);
+
+	// Rows [row_lo, row_hi) of a dense matrix, every column, row-major, as layout.value_type
+	void ReadDenseRows(const MatrixLayout &layout, idx_t row_lo, idx_t row_hi, std::vector<data_t> &values);
+
 private:
 	// Helper to set value in vector based on type
 	static void SetTypedValue(Vector &vec, idx_t row, double value);

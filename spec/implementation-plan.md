@@ -18,6 +18,8 @@ This document outlines the implementation plan for the AnnData DuckDB extension 
 - **Phase 11**: uns (Unstructured) Data - Scalar values, DataFrames, and JSON export ✅
 - **Phase 13**: Wildcard Query Support - Multi-file glob patterns with schema harmonization ✅
 - **HDF5 C API Migration**: Switched from C++ to C API for thread-safe builds ✅
+- **Long-form expression matrices**: `anndata_scan_x_long` (nonzero triplets, `obs_idx` row selection and
+  pushdown, parallel scan) and sequential read-ahead in the HTTP VFD - see [long-form-x-spec.md](long-form-x-spec.md) ✅
 
 ### 📋 Pending
 - **Phase 3**: ATTACH/DETACH - Deferred in favor of table functions

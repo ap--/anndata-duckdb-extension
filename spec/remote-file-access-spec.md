@@ -514,6 +514,20 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 3. **Redirects**: Warn on cross-domain redirects
 4. **Timeouts**: Prevent hanging on slow/unresponsive servers
 
+## Read-Ahead
+
+The VFD caches 1 MB blocks (64 MB per open file).
+
+- **Sequential read-ahead.** A miss that starts exactly where one of the last four miss streams ended doubles
+  that stream's window, up to 8 blocks. The window is fetched with up to 8 concurrent requests (curl multi,
+  connections reused).
+- **Why.** HDF5 reads chunked datasets, and their chunk-index B-tree, as many small reads at increasing
+  offsets; one block per round trip had capped throughput at `block size / latency`.
+- **Scattered misses** stay single blocks.
+- **At open,** the 16 MB prefetch is fetched concurrently too.
+
+Measurements are in [long-form-x-spec.md](long-form-x-spec.md#remote-reads).
+
 ## Future Enhancements
 
 ### Phase 4: Additional Features

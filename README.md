@@ -223,6 +223,7 @@ SELECT * FROM anndata_scan_obs('s3://bucket/project/*.h5ad');
 - Query observation (cell) metadata from `.obs`
 - Query variable (gene) metadata from `.var`
 - Query expression matrix (`.X`) in wide format with genes as columns
+- Query expression matrices (`.X`, `raw/X`, layers) in long form, one row per nonzero entry, reading only selected cells
 - Query dimensional reductions from `.obsm` and `.varm` (PCA, UMAP, etc.)
 - Query pairwise matrices from `.obsp` and `.varp`
 - Query alternative expression matrices from `.layers`
@@ -261,6 +262,29 @@ SELECT * FROM anndata_scan_x('data.h5ad');
 -- Use custom gene name column (default is '_index')
 SELECT * FROM anndata_scan_x('data.h5ad', 'gene_symbols');
 ```
+
+#### Expression Matrices in Long Form
+
+Wide form needs one column per gene, which doesn't scale to tens of thousands of genes. `anndata_scan_x_long`
+returns one row per nonzero entry instead: `obs_idx`, `var_idx` and `value` in the stored type (FLOAT for
+float32 counts). It reads X, `raw` (raw/X) or a layer, scans in parallel, and can read only selected cells:
+
+```sql
+-- All nonzero raw counts, with gene ids from var
+SELECT x.obs_idx, v._index AS gene_id, x.value
+FROM anndata_scan_x_long('data.h5ad', matrix := 'raw') x
+JOIN anndata_scan_raw_var('data.h5ad') v USING (var_idx);
+
+-- Only some cells: collect their indices from obs, then read just those rows
+SET VARIABLE t_cells = (SELECT list(obs_idx) FROM anndata_scan_obs('data.h5ad') WHERE cell_type ILIKE '%T cell%');
+SELECT * FROM anndata_scan_x_long('data.h5ad', obs_idx := getvariable('t_cells'));
+
+-- Layers, and WHERE filters on obs_idx (=, <, >, BETWEEN, IN) also limit what is read
+SELECT * FROM anndata_scan_x_long('data.h5ad', matrix := 'layers/counts') WHERE obs_idx BETWEEN 0 AND 999;
+```
+
+`obs_idx := NULL` (for example `list()` over zero matching cells) reads no cells. With a glob, a `_file_name`
+column is added and `obs_idx` counts within each file.
 
 #### Dimensional Reductions (obsm/varm)
 
