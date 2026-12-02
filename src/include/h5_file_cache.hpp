@@ -28,14 +28,18 @@
 namespace duckdb {
 
 // Global lock for HDF5 operations when library is not threadsafe.
-// On threadsafe builds (Linux/macOS), Acquire() returns an empty lock (no overhead).
-// On non-threadsafe builds (Windows), all HDF5 operations are serialized.
+// On threadsafe builds (the vcpkg builds for Linux/macOS), Acquire() returns an empty lock (no overhead).
+// On non-threadsafe builds (Windows, or Homebrew's HDF5 on macOS), all HDF5 operations are serialized, so every
+// function that calls HDF5 must hold it.
 // Uses recursive_mutex to allow nested calls within the same thread.
 class H5GlobalLock {
 public:
 	static std::recursive_mutex &GetMutex() {
-		static std::recursive_mutex mu;
-		return mu;
+		// Never destroyed: H5FileCache's instance is created before this mutex, so it is destroyed after it at exit,
+		// and closing its cached files (H5FileDeleter) takes this lock. A destroyed mutex aborts the process
+		// ("recursive_mutex lock failed") on every exit after a file was opened.
+		static auto *mu = new std::recursive_mutex();
+		return *mu;
 	}
 
 	static bool IsThreadSafe() {

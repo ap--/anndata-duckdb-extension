@@ -38,6 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **Non-thread-safe HDF5 builds (Windows, Homebrew's HDF5 on macOS).**
+  - **Abort on exit** (#66). DuckDB aborted on every exit after a file had been opened
+    (`recursive_mutex lock failed`). `H5FileCache`'s instance outlives the `H5GlobalLock` mutex, and closing its
+    cached files at exit locks it. The mutex is now never destroyed.
+  - **Crash in parallel scans.** `HasRawData()` (called by `anndata_info` and the raw scanners) and
+    `ReadSparseXMatrixCSR/CSC()` called HDF5 without `H5GlobalLock`. In a UNION of two `anndata_info` scans this
+    corrupted HDF5's state and crashed the other scan: `anndata_union.test` failed ~7% of runs. It now passes
+    60/60.
 - **S3 deploy (#56):** `osx_amd64` removed from the deploy matrix (extension-ci-tools does not build it
   for v2.0.0), and `fail-fast` disabled.
   - What went wrong in v0.16.0: the missing `osx_amd64` artifact failed one deploy job, which cancelled

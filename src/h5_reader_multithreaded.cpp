@@ -1391,6 +1391,7 @@ H5ReaderMultithreaded::XMatrixInfo H5ReaderMultithreaded::GetXMatrixInfo() {
 }
 
 bool H5ReaderMultithreaded::HasRawData() {
+	auto h5_lock = H5GlobalLock::Acquire();
 	return IsGroupPresent("/raw");
 }
 
@@ -1938,11 +1939,13 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseXMatrix
 
 H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseXMatrixCSR(idx_t obs_start, idx_t obs_count,
                                                                                     idx_t var_start, idx_t var_count) {
+	auto h5_lock = H5GlobalLock::Acquire();
 	return ReadSparseMatrixCSR("/X", obs_start, obs_count, var_start, var_count);
 }
 
 H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseXMatrixCSC(idx_t obs_start, idx_t obs_count,
                                                                                     idx_t var_start, idx_t var_count) {
+	auto h5_lock = H5GlobalLock::Acquire();
 	return ReadSparseMatrixCSC("/X", obs_start, obs_count, var_start, var_count);
 }
 
