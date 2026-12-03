@@ -142,12 +142,8 @@ vector<TableViewInfo> DiscoverAnndataTables(const string &file_path, const strin
 	} else {
 		// Create reader with S3 credentials if available
 		if (context) {
-			H5FileCache::RemoteConfig config;
-			if (GetS3ConfigFromSecrets(*context, file_path, config)) {
-				reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path, &config);
-			} else {
-				reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path);
-			}
+			auto config = GetRemoteConfig(*context, file_path);
+			reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path, &config);
 		} else {
 			reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path);
 		}
@@ -368,13 +364,8 @@ static unique_ptr<Catalog> AnndataStorageAttach(optional_ptr<StorageExtensionInf
 	options.options.erase("VAR_ID_COLUMN");
 
 	// Create reader once - reuse for both var column detection and table discovery
-	H5FileCache::RemoteConfig config;
-	unique_ptr<H5ReaderMultithreaded> reader_ptr;
-	if (GetS3ConfigFromSecrets(context, file_path, config)) {
-		reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path, &config);
-	} else {
-		reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path);
-	}
+	auto config = GetRemoteConfig(context, file_path);
+	auto reader_ptr = make_uniq<H5ReaderMultithreaded>(file_path, &config);
 
 	// Auto-detect var columns if not specified
 	bool auto_detected = false;

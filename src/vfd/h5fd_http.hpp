@@ -32,9 +32,13 @@ struct RemoteFileConfig {
 	std::string s3_endpoint;
 	bool s3_use_ssl = true;
 
-	// HTTP configuration
-	size_t prefetch_size = 16 * 1024 * 1024; // 16MB default prefetch
-	size_t cache_size = 64 * 1024 * 1024;    // 64MB default cache
+	// HTTP configuration (see H5FileCache::RemoteConfig)
+	size_t prefetch_size = 16 * 1024 * 1024; // Fetched when the file is opened
+	size_t cache_size = 64 * 1024 * 1024;    // Block cache
+	size_t block_size = 1024 * 1024;         // Unit of fetching and caching
+	size_t concurrency = 8;                  // Range requests in flight
+	size_t readahead_streams = 4;            // Sequential miss streams tracked
+	size_t max_readahead = 0;                // Read-ahead window cap in bytes; 0 sizes it from the link
 	int timeout_seconds = 30;
 
 	// Check if this is a remote URL
@@ -65,10 +69,14 @@ hid_t H5FD_http_get_driver_id();
 
 // Configuration structure for HTTP VFD FAPL
 struct H5FD_http_fapl_t {
-	char url[4096];       // Remote URL
-	size_t prefetch_size; // Initial prefetch size
-	size_t cache_size;    // Block cache size
-	int timeout_seconds;  // Request timeout
+	char url[4096];           // Remote URL
+	size_t prefetch_size;     // Initial prefetch size
+	size_t cache_size;        // Block cache size
+	size_t block_size;        // Cache block size
+	size_t concurrency;       // Range requests in flight
+	size_t readahead_streams; // Sequential miss streams tracked
+	size_t max_readahead;     // Read-ahead window cap in bytes (0: sized from the observed link)
+	int timeout_seconds;      // Request timeout
 
 	// S3-specific (for s3:// URLs)
 	char s3_region[64];

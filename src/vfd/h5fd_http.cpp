@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <ctime>
 #include <list>
+#include <cmath>
 #include <limits>
 #include <unordered_map>
 #include <openssl/hmac.h>
@@ -381,6 +382,13 @@ public:
 	    : block_size_(block_size), max_blocks_(max_blocks), hits_(0), misses_(0) {
 	}
 
+	//! Empties the cache and sets its geometry
+	void Configure(size_t block_size, size_t max_blocks) {
+		Clear();
+		block_size_ = block_size;
+		max_blocks_ = max_blocks;
+	}
+
 	// Try to read from cache, returns true if fully satisfied from cache
 	bool TryRead(void *buf, size_t offset, size_t size) {
 		if (size == 0) {
@@ -539,6 +547,7 @@ public:
 		if (config) {
 			config_ = *config;
 		}
+		ApplyConfig();
 
 		// Clear any previous HTTP error
 		ClearLastHttpError();
@@ -742,7 +751,8 @@ public:
 
 	// Fetches the uncached blocks covering `ranges` (file offset, size), several requests at a time, so that the
 	// reads HDF5 makes next are served from memory: one request per block, one after another, costs a round trip
-	// each, which is what bounds remote throughput. Failures are ignored here and reported by the Read() that then
+	// each, which is what bounds remote throughput. Consecutive blocks share a request, sized so that the blocks
+	// are spread over all `concurrency` connections. Failures are ignored here and reported by the Read() that then
 	// fetches the block itself. Like Read(), only called from HDF5 (open and read callbacks), which serializes them.
 	void PrefetchRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
 		std::vector<size_t> blocks;
@@ -772,9 +782,22 @@ public:
 			}
 		}
 
+		// Runs of consecutive blocks, at most blocks_per_request long
+		size_t blocks_per_request = (blocks.size() + config_.concurrency - 1) / config_.concurrency;
+		std::vector<std::pair<size_t, size_t>> requests; // (first block, block count)
+		for (size_t i = 0; i < blocks.size();) {
+			size_t j = i + 1;
+			while (j < blocks.size() && blocks[j] == blocks[j - 1] + 1 && j - i < blocks_per_request) {
+				j++;
+			}
+			requests.emplace_back(blocks[i], j - i);
+			i = j;
+		}
+
 		struct Transfer {
 			CURL *easy = nullptr;
-			size_t block = 0;
+			size_t first_block = 0;
+			size_t n_blocks = 0;
 			size_t expected = 0;
 			std::vector<uint8_t> data;
 			struct curl_slist *headers = nullptr;
@@ -785,9 +808,13 @@ public:
 		size_t active = 0;
 		auto start_next = [&]() {
 			auto transfer = std::make_unique<Transfer>();
-			transfer->block = blocks[next++];
-			uint64_t offset = static_cast<uint64_t>(transfer->block) * block_size;
-			transfer->expected = static_cast<size_t>(std::min<uint64_t>(offset + block_size, file_size_) - offset);
+			transfer->first_block = requests[next].first;
+			transfer->n_blocks = requests[next].second;
+			next++;
+			uint64_t offset = static_cast<uint64_t>(transfer->first_block) * block_size;
+			uint64_t end =
+			    std::min<uint64_t>(offset + static_cast<uint64_t>(transfer->n_blocks) * block_size, file_size_);
+			transfer->expected = static_cast<size_t>(end - offset);
 			transfer->data.reserve(transfer->expected);
 			transfer->easy = curl_easy_init();
 			if (!transfer->easy) {
@@ -804,7 +831,7 @@ public:
 			curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, WriteCallback);
 			curl_easy_setopt(easy, CURLOPT_WRITEDATA, &transfer->data);
 			curl_easy_setopt(easy, CURLOPT_PRIVATE, transfer.get());
-			uint64_t last = offset + transfer->expected - 1;
+			uint64_t last = end - 1;
 			if (config_.s3_access_key[0] != '\0') {
 				transfer->headers =
 				    CreateS3AuthHeaders(url_, "bytes=" + std::to_string(offset) + "-" + std::to_string(last));
@@ -828,7 +855,7 @@ public:
 			active--;
 		};
 
-		while (next < blocks.size() && active < PREFETCH_PARALLELISM) {
+		while (next < requests.size() && active < config_.concurrency) {
 			start_next();
 		}
 		while (active > 0) {
@@ -845,14 +872,19 @@ public:
 				curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &transfer);
 				long http_code = 0;
 				curl_easy_getinfo(message->easy_handle, CURLINFO_RESPONSE_CODE, &http_code);
-				// Only a partial-content answer is the requested block (a 200 would be the file from byte 0)
+				// Only a partial-content answer is the requested range (a 200 would be the file from byte 0)
 				if (message->data.result == CURLE_OK && http_code == 206 &&
 				    transfer->data.size() >= transfer->expected) {
-					transfer->data.resize(transfer->expected);
-					cache_.StoreBlock(transfer->block, std::move(transfer->data));
+					RecordTransfer(message->easy_handle, transfer->expected);
+					for (size_t i = 0; i < transfer->n_blocks; i++) {
+						size_t begin = i * block_size;
+						size_t end = std::min(begin + block_size, transfer->expected);
+						const uint8_t *data = transfer->data.data();
+						cache_.StoreBlock(transfer->first_block + i, std::vector<uint8_t>(data + begin, data + end));
+					}
 				}
 				finish(*transfer);
-				if (next < blocks.size()) {
+				if (next < requests.size()) {
 					start_next();
 				}
 			}
@@ -876,10 +908,26 @@ private:
 		size_t next_block = std::numeric_limits<size_t>::max();
 		size_t window = 1;
 	};
-	static constexpr size_t READ_STREAMS = 4;
-	static constexpr size_t MAX_READAHEAD_BLOCKS = 8;
-	ReadStream streams_[READ_STREAMS];
+	std::vector<ReadStream> streams_;
 	size_t next_stream_ = 0;
+
+	// The read-ahead window of a stream grows to this many blocks. Unless set (anndata_http_max_readahead), it is
+	// 8 MiB, or twice the bandwidth-delay product of all connections if that is more: the round trip that starts
+	// each window then costs at most a third of its time.
+	static constexpr size_t MIN_READAHEAD_BYTES = size_t(8) * 1024 * 1024;
+	size_t MaxReadaheadBlocks() const {
+		size_t block_size = cache_.GetBlockSize();
+		size_t cap = std::max<size_t>(1, cache_.GetMaxBlocks() / 2);
+		if (config_.max_readahead > 0) {
+			return std::min(cap, std::max<size_t>(1, config_.max_readahead / block_size));
+		}
+		double bytes = static_cast<double>(MIN_READAHEAD_BYTES);
+		if (latency_seconds_ > 0 && throughput_ > 0) {
+			bytes = std::max(bytes, 2.0 * latency_seconds_ * throughput_ * static_cast<double>(config_.concurrency));
+		}
+		auto blocks = static_cast<size_t>(std::ceil(bytes / static_cast<double>(block_size)));
+		return std::min(cap, std::max<size_t>(1, blocks));
+	}
 
 	// Returns how many blocks to fetch from first_block on
 	size_t NoteMiss(size_t first_block, size_t last_block) {
@@ -889,16 +937,55 @@ private:
 			// skip a block, like rows selected far apart, are not a stream
 			if (stream.next_block != std::numeric_limits<size_t>::max() && first_block + 1 >= stream.next_block &&
 			    first_block <= stream.next_block) {
-				stream.window = std::min(stream.window * 2, MAX_READAHEAD_BLOCKS);
+				stream.window = std::min(stream.window * 2, MaxReadaheadBlocks());
 				size_t blocks = std::max(stream.window, needed);
 				stream.next_block = first_block + blocks;
 				return blocks;
 			}
 		}
-		auto &stream = streams_[next_stream_++ % READ_STREAMS];
+		auto &stream = streams_[next_stream_++ % streams_.size()];
 		stream.next_block = last_block + 1;
 		stream.window = 1;
 		return needed;
+	}
+
+	// Normalizes config_ (a FAPL may carry zeros) and sizes the cache and the read-ahead streams from it
+	void ApplyConfig() {
+		if (config_.block_size == 0) {
+			config_.block_size = BlockCache::DEFAULT_BLOCK_SIZE;
+		}
+		config_.block_size = std::max<size_t>(config_.block_size, 4096);
+		config_.concurrency = std::max<size_t>(config_.concurrency, 1);
+		config_.readahead_streams = std::max<size_t>(config_.readahead_streams, 1);
+		if (config_.timeout_seconds <= 0) {
+			config_.timeout_seconds = 30;
+		}
+		// At least two blocks, so that a read spanning a block boundary fits
+		cache_.Configure(config_.block_size, std::max<size_t>(2, config_.cache_size / config_.block_size));
+		streams_.assign(config_.readahead_streams, ReadStream());
+		next_stream_ = 0;
+	}
+
+	// Link measurements from completed range requests, as moving averages: the time to the first byte, and the
+	// rate at which one connection then receives
+	double latency_seconds_ = 0;
+	double throughput_ = 0; // bytes per second
+	void RecordTransfer(CURL *easy, size_t bytes) {
+		curl_off_t first_byte_us = 0;
+		curl_off_t total_us = 0;
+		if (curl_easy_getinfo(easy, CURLINFO_STARTTRANSFER_TIME_T, &first_byte_us) != CURLE_OK ||
+		    curl_easy_getinfo(easy, CURLINFO_TOTAL_TIME_T, &total_us) != CURLE_OK || first_byte_us <= 0) {
+			return;
+		}
+		constexpr double WEIGHT = 0.25;
+		double latency = static_cast<double>(first_byte_us) / 1e6;
+		latency_seconds_ = latency_seconds_ == 0 ? latency : (1 - WEIGHT) * latency_seconds_ + WEIGHT * latency;
+		// Too short a transfer says little about the rate
+		double receive_seconds = static_cast<double>(total_us - first_byte_us) / 1e6;
+		if (bytes >= size_t(256) * 1024 && receive_seconds > 0.001) {
+			double rate = static_cast<double>(bytes) / receive_seconds;
+			throughput_ = throughput_ == 0 ? rate : (1 - WEIGHT) * throughput_ + WEIGHT * rate;
+		}
 	}
 
 	static size_t HeaderCallback(char *buffer, size_t size, size_t nitems, void *userdata) {
@@ -1029,6 +1116,7 @@ private:
 		if (response_buffer.size() < size) {
 			return false;
 		}
+		RecordTransfer(curl_, size);
 
 		memcpy(buf, response_buffer.data(), size);
 		return true;
@@ -1192,9 +1280,8 @@ private:
 	char error_buffer_[CURL_ERROR_SIZE];
 	// Kept across PrefetchRanges() calls so its connections are reused
 	CURLM *multi_ = nullptr;
-	static constexpr size_t PREFETCH_PARALLELISM = 8;
 	std::string url_;
-	H5FD_http_fapl_t config_;
+	H5FD_http_fapl_t config_ {};
 	uint64_t file_size_;
 	bool supports_range_ = false;
 	std::string s3_redirect_region_; // Captured from x-amz-bucket-region header on 301
@@ -1323,9 +1410,14 @@ static H5FD_t *H5FD_http_open(const char *name, unsigned flags, hid_t fapl_id, h
 
 	// Get FAPL configuration
 	H5FD_http_fapl_t config = {};
-	config.prefetch_size = 16 * 1024 * 1024; // 16MB default
-	config.cache_size = 64 * 1024 * 1024;    // 64MB default
-	config.timeout_seconds = 30;
+	const RemoteFileConfig defaults;
+	config.prefetch_size = defaults.prefetch_size;
+	config.cache_size = defaults.cache_size;
+	config.block_size = defaults.block_size;
+	config.concurrency = defaults.concurrency;
+	config.readahead_streams = defaults.readahead_streams;
+	config.max_readahead = defaults.max_readahead;
+	config.timeout_seconds = defaults.timeout_seconds;
 	config.s3_use_ssl = true;
 
 	if (fapl_id != H5P_DEFAULT) {
@@ -1532,6 +1624,10 @@ hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {
 	strncpy(http_config.url, path.c_str(), sizeof(http_config.url) - 1);
 	http_config.prefetch_size = config.prefetch_size;
 	http_config.cache_size = config.cache_size;
+	http_config.block_size = config.block_size;
+	http_config.concurrency = config.concurrency;
+	http_config.readahead_streams = config.readahead_streams;
+	http_config.max_readahead = config.max_readahead;
 	http_config.timeout_seconds = config.timeout_seconds;
 
 	if (!config.s3_region.empty()) {

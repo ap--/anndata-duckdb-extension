@@ -75,7 +75,8 @@ struct H5FileDeleter {
 
 class H5FileCache {
 public:
-	// Configuration for remote file access
+	// Configuration for remote file access. The I/O fields come from the anndata_http_* settings
+	// (anndata_settings.cpp); their defaults here are the settings' defaults.
 	struct RemoteConfig {
 		std::string s3_region;
 		std::string s3_access_key;
@@ -83,17 +84,49 @@ public:
 		std::string s3_session_token;
 		std::string s3_endpoint;
 		bool s3_use_ssl = true;
-		size_t prefetch_size = 16 * 1024 * 1024; // 16MB
-		size_t cache_size = 64 * 1024 * 1024;    // 64MB
+		size_t prefetch_size = 16 * 1024 * 1024; // Fetched (concurrently) when a file is opened
+		size_t cache_size = 64 * 1024 * 1024;    // Block cache per open file
+		size_t block_size = 1024 * 1024;         // Unit of fetching and caching
+		size_t concurrency = 8;                  // Range requests in flight per file
+		size_t readahead_streams = 4;            // Sequential miss streams tracked for read-ahead
+		size_t max_readahead = 0;                // Read-ahead window cap in bytes; 0 sizes it from the link
 		int timeout_seconds = 30;
+
+		// Everything that affects how a file is opened and read, so that a changed setting (or credential) opens
+		// the file again instead of reusing a handle opened with the old one
+		std::string Fingerprint() const {
+			std::string result;
+			for (const auto *field : {&s3_region, &s3_access_key, &s3_secret_key, &s3_session_token, &s3_endpoint}) {
+				result += *field;
+				result += '\x1f';
+			}
+			for (size_t value : {prefetch_size, cache_size, block_size, concurrency, readahead_streams, max_readahead,
+			                     static_cast<size_t>(timeout_seconds), static_cast<size_t>(s3_use_ssl)}) {
+				result += std::to_string(value);
+				result += '\x1f';
+			}
+			return result;
+		}
 	};
 
 	static std::shared_ptr<hid_t> Open(const std::string &path, const RemoteConfig *remote_config = nullptr) {
 		static H5FileCache &instance = Instance();
 		std::lock_guard<std::mutex> guard(instance.mu_);
 
+		// Detect URL scheme
+		bool is_s3 = (path.rfind("s3://", 0) == 0 || path.rfind("s3a://", 0) == 0);
+		bool is_http = (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0);
+		bool is_remote = is_s3 || is_http;
+
+		// A remote file is cached per configuration
+		std::string key = path;
+		if (is_remote) {
+			key += '\x1e';
+			key += remote_config ? remote_config->Fingerprint() : RemoteConfig().Fingerprint();
+		}
+
 		// Check if we have a cached handle
-		auto it = instance.map_.find(path);
+		auto it = instance.map_.find(key);
 		if (it != instance.map_.end()) {
 			if (auto sp = it->second.lock()) {
 				// Cached handle still alive - move to front of LRU
@@ -110,11 +143,6 @@ public:
 
 		hid_t file = H5I_INVALID_HID;
 
-		// Detect URL scheme
-		bool is_s3 = (path.rfind("s3://", 0) == 0 || path.rfind("s3a://", 0) == 0);
-		bool is_http = (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0);
-		bool is_remote = is_s3 || is_http;
-
 #ifndef DUCKDB_NO_REMOTE_VFD
 		if (is_http || is_s3) {
 			// Use our HTTP VFD for all remote URLs (HTTP/HTTPS/S3)
@@ -129,6 +157,10 @@ public:
 				config.s3_use_ssl = remote_config->s3_use_ssl;
 				config.prefetch_size = remote_config->prefetch_size;
 				config.cache_size = remote_config->cache_size;
+				config.block_size = remote_config->block_size;
+				config.concurrency = remote_config->concurrency;
+				config.readahead_streams = remote_config->readahead_streams;
+				config.max_readahead = remote_config->max_readahead;
 				config.timeout_seconds = remote_config->timeout_seconds;
 			}
 			file = H5Fopen_remote(path, config);
@@ -202,7 +234,7 @@ public:
 		std::shared_ptr<hid_t> handle(new hid_t(file), H5FileDeleter {});
 
 		// Store weak pointer in cache
-		instance.map_[path] = handle;
+		instance.map_[key] = handle;
 
 		// Keep handle alive in LRU cache
 		instance.AddToLRU(handle);

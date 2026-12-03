@@ -265,6 +265,20 @@ WHERE property = 'n_obs';
 
 ## Configuration Parameters
 
+### Remote I/O Settings
+
+Sizes are in bytes. They apply to remote files opened after they are set
+([remote-file-access-spec.md](remote-file-access-spec.md#read-ahead)).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `anndata_http_block_size` | UBIGINT | 1048576 | Unit of fetching and caching |
+| `anndata_http_cache_size` | UBIGINT | 67108864 | Block cache per open file (at least two blocks) |
+| `anndata_http_prefetch_on_open` | UBIGINT | 16777216 | Fetched from the start of a file when it is opened; 0 turns it off |
+| `anndata_http_concurrency` | UBIGINT | 8 | Range requests in flight per file |
+| `anndata_http_readahead_streams` | UBIGINT | 4 | Sequential read streams tracked per file |
+| `anndata_http_max_readahead` | UBIGINT | 0 | Largest read-ahead window; 0 sizes it from the measured latency and throughput |
+
 ### Global Settings
 
 Set using DuckDB's SET command:

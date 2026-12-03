@@ -1,4 +1,5 @@
 #include "include/anndata_extension.hpp"
+#include "include/anndata_settings.hpp"
 #include "include/anndata_storage.hpp"
 #include "include/h5fd_duckdb_fs.hpp"
 #include "anndata_version.hpp"
@@ -84,6 +85,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Register the AnnData storage extension for ATTACH support
 	auto &config = DBConfig::GetConfig(db);
 	StorageExtension::Register(config, "anndata", CreateAnndataStorageExtension());
+
+	RegisterAnndataSettings(config);
 }
 
 void AnndataExtension::Load(ExtensionLoader &loader) {

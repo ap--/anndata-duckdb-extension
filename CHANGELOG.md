@@ -26,6 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **Remote I/O is configurable, and read-ahead adapts to the link** (`anndata_http_*` settings). The block size
+  (1 MiB), cache size (64 MiB per file), prefetch on open (16 MiB), request concurrency (8), read-ahead streams
+  (4) and the read-ahead window cap were compile-time constants.
+  - `anndata_http_max_readahead` = 0 (the default) sizes the window cap from the link: twice the measured
+    latency × throughput × concurrency, at least 8 MiB (the old fixed cap) and at most half the cache.
+  - Consecutive blocks of a read-ahead window share a request: a 32-block window is 8 requests of 4 blocks,
+    not 32 requests.
+  - `anndata_http_cache_size` was passed to the HTTP driver but ignored; it now sizes the cache.
+  - A remote file is cached per settings and credentials, so a changed setting opens it again.
+  - A full scan of a 242 MB file over a 90 ms, 30 MB/s-per-connection link: 7.3 s → 6.1 s with the defaults,
+    4.4 s with a 256 MiB cache, a 64 MiB window and 16 connections.
 - **Remote reads fetch sequential data concurrently.** The HTTP VFD fetched one 1 MB block per round trip.
   - It now detects sequential miss streams and fetches a growing window of up to 8 blocks with concurrent
     requests. The 16 MB prefetch at open is concurrent too.

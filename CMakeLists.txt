@@ -159,6 +159,7 @@ endif()
 set(EXTENSION_SOURCES
     src/anndata_extension.cpp
     src/anndata_scanner.cpp
+    src/anndata_settings.cpp
     src/anndata_storage.cpp
     src/anndata_x_long.cpp
     src/h5_matrix_layout.cpp

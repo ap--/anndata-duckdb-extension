@@ -156,6 +156,26 @@ CREATE SECRET minio_secret (
 ATTACH 's3://bucket/data.h5ad' AS miniodata (TYPE ANNDATA);
 ```
 
+#### Tuning Remote Reads
+
+Remote files are fetched in blocks into a cache per open file. Sequential reads are detected and read ahead
+with several concurrent range requests. These settings apply to files opened after they are set:
+
+| Setting | Default | |
+|---|---|---|
+| `anndata_http_block_size` | 1 MiB | Unit of fetching and caching |
+| `anndata_http_cache_size` | 64 MiB | Block cache per open file (up to 8 files stay open) |
+| `anndata_http_prefetch_on_open` | 16 MiB | Fetched from the start of a file when it is opened; 0 turns it off |
+| `anndata_http_concurrency` | 8 | Range requests in flight per file |
+| `anndata_http_readahead_streams` | 4 | Sequential read streams tracked per file |
+| `anndata_http_max_readahead` | 0 (auto) | Largest read-ahead window in bytes. Auto: at least 8 MiB, or twice the measured latency × throughput × concurrency, at most half the cache |
+
+On a high-latency link (another region), a larger cache lets the read-ahead window grow:
+
+```sql
+SET anndata_http_cache_size = 268435456; -- 256 MiB
+```
+
 You can also use the function syntax:
 ```sql
 -- Load the extension

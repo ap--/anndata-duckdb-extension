@@ -13,11 +13,8 @@ namespace duckdb {
 
 // Helper function to create H5ReaderMultithreaded with S3 credentials if available
 unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const string &file_path) {
-	H5FileCache::RemoteConfig config;
-	if (GetS3ConfigFromSecrets(context, file_path, config)) {
-		return make_uniq<H5ReaderMultithreaded>(file_path, &config);
-	}
-	return make_uniq<H5ReaderMultithreaded>(file_path);
+	auto config = GetRemoteConfig(context, file_path);
+	return make_uniq<H5ReaderMultithreaded>(file_path, &config);
 }
 
 // Helper to parse schema_mode from named parameters
@@ -162,12 +159,8 @@ bool AnndataScanner::IsAnndataFile(ClientContext &context, const string &path) {
 	// For S3 URLs, get credentials from DuckDB's secret manager or global settings
 	// For remote files, let errors propagate so callers see the real error
 	try {
-		H5FileCache::RemoteConfig config;
-		if (GetS3ConfigFromSecrets(context, path, config)) {
-			H5ReaderMultithreaded reader(path, &config);
-			return reader.IsValidAnnData();
-		}
-		H5ReaderMultithreaded reader(path);
+		auto config = GetRemoteConfig(context, path);
+		H5ReaderMultithreaded reader(path, &config);
 		return reader.IsValidAnnData();
 	} catch (const IOException &e) {
 #ifdef __EMSCRIPTEN__

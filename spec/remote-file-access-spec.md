@@ -169,22 +169,9 @@ To minimize HTTP round-trips:
 
 ### Configuration
 
-```sql
--- Enable/disable HTTP VFD (default: enabled)
-SET anndata_http_vfd_enabled = true;
-
--- Pre-cache size on file open (default: 16MB)
-SET anndata_http_prefetch_size = '16MB';
-
--- Read-ahead chunk size (default: 1MB)
-SET anndata_http_chunk_size = '1MB';
-
--- Block cache size (default: 64MB)
-SET anndata_http_cache_size = '64MB';
-
--- Request timeout (default: 30s)
-SET anndata_http_timeout = 30;
-```
+The implemented settings (sizes in bytes) are listed under [Read-Ahead](#read-ahead):
+`anndata_http_block_size`, `anndata_http_cache_size`, `anndata_http_prefetch_on_open`,
+`anndata_http_concurrency`, `anndata_http_readahead_streams` and `anndata_http_max_readahead`.
 
 ## Architecture
 
@@ -516,17 +503,39 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 
 ## Read-Ahead
 
-The VFD caches 1 MB blocks (64 MB per open file).
+The VFD caches blocks of `anndata_http_block_size` (1 MiB), `anndata_http_cache_size` (64 MiB) per open file.
 
-- **Sequential read-ahead.** A miss that starts exactly where one of the last four miss streams ended doubles
-  that stream's window, up to 8 blocks. The window is fetched with up to 8 concurrent requests (curl multi,
-  connections reused).
+- **Sequential read-ahead.** A miss that starts exactly where one of the last `anndata_http_readahead_streams`
+  (4) miss streams ended doubles that stream's window. The window is fetched with up to
+  `anndata_http_concurrency` (8) concurrent requests (curl multi, connections reused).
+- **Requests are coalesced.** Consecutive missing blocks share a request, sized so that the window is spread
+  over all connections: a 32-block window is 8 requests of 4 blocks, not 32 requests of one. Each request
+  still pays a round trip, and S3 bills per request.
+- **The window cap adapts to the link** unless `anndata_http_max_readahead` sets it. Each completed request
+  updates moving averages of the time to the first byte (latency) and of the receive rate per connection.
+  The cap is twice the bandwidth-delay product of all connections (`2 × latency × rate × concurrency`), at
+  least 8 MiB and at most half the cache. Fetching a window then spends at most a third of its time on the
+  round trip. It was a fixed 8 blocks.
 - **Why.** HDF5 reads chunked datasets, and their chunk-index B-tree, as many small reads at increasing
   offsets; one block per round trip had capped throughput at `block size / latency`.
 - **Scattered misses** stay single blocks.
-- **At open,** the 16 MB prefetch is fetched concurrently too.
+- **At open,** the `anndata_http_prefetch_on_open` (16 MiB) prefetch is fetched concurrently too.
+- **Settings apply when a file is opened.** `H5FileCache` keys remote files by URL and settings (and
+  credentials), so a changed setting opens the file again instead of reusing a handle opened with the old one.
 
-Measurements are in [long-form-x-spec.md](long-form-x-spec.md#remote-reads).
+Measured with a 242 MB synthetic CELLxGENE-like file (100k cells, 98M raw/X entries, gzip-4, 8K/4K-element
+chunks) from a local server with 90 ms latency and 30 MB/s per connection; full `anndata_scan_x_long` scan:
+
+| | Time | Requests |
+|---|---|---|
+| Before (8-block cap, one request per block) | 7.3 s | 234 |
+| Adaptive cap, coalesced requests (defaults) | 6.1 s | 124 |
+| `anndata_http_cache_size` = 256 MiB | 4.8 s | 89 |
+| 256 MiB cache, `anndata_http_max_readahead` = 64 MiB, `anndata_http_concurrency` = 16 | 4.4 s | 129 |
+
+The local scan takes 1.8 s. The rest is HDF5 decompressing a window only after it arrived, under its lock;
+reading chunks outside HDF5 is the next step. Earlier measurements are in
+[long-form-x-spec.md](long-form-x-spec.md#remote-reads).
 
 ## Future Enhancements
 

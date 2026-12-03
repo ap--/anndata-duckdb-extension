@@ -1,0 +1,87 @@
+#include "include/anndata_settings.hpp"
+#include "include/duckdb_compat.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+
+namespace duckdb {
+
+namespace {
+
+struct SizeSetting {
+	const char *name;
+	const char *description;
+	size_t H5FileCache::RemoteConfig::*field;
+	uint64_t min;
+	uint64_t max;
+};
+
+constexpr uint64_t KIB = 1024;
+constexpr uint64_t MIB = 1024 * KIB;
+constexpr uint64_t GIB = 1024 * MIB;
+
+// The remote I/O settings. Each applies when a file is opened; a handle that is still cached from before the change
+// is not reused (H5FileCache keys remote files by their settings).
+const SizeSetting SIZE_SETTINGS[] = {
+    {"anndata_http_block_size",
+     "Size in bytes of the blocks in which the anndata extension fetches and caches remote .h5ad files.",
+     &H5FileCache::RemoteConfig::block_size, 4 * KIB, GIB},
+    {"anndata_http_cache_size",
+     "Size in bytes of the block cache of each open remote .h5ad file. It holds at least two blocks.",
+     &H5FileCache::RemoteConfig::cache_size, 0, 1024 * GIB},
+    {"anndata_http_prefetch_on_open",
+     "Bytes fetched from the start of a remote .h5ad file when it is opened, where HDF5 keeps most metadata. 0 "
+     "turns the prefetch off.",
+     &H5FileCache::RemoteConfig::prefetch_size, 0, 1024 * GIB},
+    {"anndata_http_concurrency", "Range requests the anndata extension keeps in flight per remote .h5ad file.",
+     &H5FileCache::RemoteConfig::concurrency, 1, 1024},
+    {"anndata_http_readahead_streams",
+     "Sequential read streams per remote .h5ad file that the anndata extension detects and reads ahead.",
+     &H5FileCache::RemoteConfig::readahead_streams, 1, 1024},
+    {"anndata_http_max_readahead",
+     "Largest read-ahead window in bytes for a sequential read of a remote .h5ad file. 0 (the default) sizes it "
+     "from the observed latency and throughput: at least 8 MiB, at most half the cache.",
+     &H5FileCache::RemoteConfig::max_readahead, 0, 1024 * GIB},
+};
+
+template <idx_t INDEX>
+void ValidateSizeSetting(ClientContext &context, SetScope scope, Value &parameter) {
+	auto &setting = SIZE_SETTINGS[INDEX];
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto value = parameter.GetValue<uint64_t>();
+	if (value < setting.min || value > setting.max) {
+		throw InvalidInputException("%s must be between %llu and %llu, got %llu", setting.name, setting.min,
+		                            setting.max, value);
+	}
+}
+
+const set_option_callback_t SIZE_VALIDATORS[] = {ValidateSizeSetting<0>, ValidateSizeSetting<1>,
+                                                 ValidateSizeSetting<2>, ValidateSizeSetting<3>,
+                                                 ValidateSizeSetting<4>, ValidateSizeSetting<5>};
+
+static_assert(sizeof(SIZE_SETTINGS) / sizeof(SIZE_SETTINGS[0]) == sizeof(SIZE_VALIDATORS) / sizeof(SIZE_VALIDATORS[0]),
+              "one validator per size setting");
+
+} // namespace
+
+void RegisterAnndataSettings(DBConfig &config) {
+	const H5FileCache::RemoteConfig defaults;
+	idx_t index = 0;
+	for (auto &setting : SIZE_SETTINGS) {
+		config.AddExtensionOption(setting.name, setting.description, LogicalType::UBIGINT,
+		                          Value::UBIGINT(defaults.*setting.field), SIZE_VALIDATORS[index++]);
+	}
+}
+
+void ApplyRemoteIOSettings(ClientContext &context, H5FileCache::RemoteConfig &config) {
+	for (auto &setting : SIZE_SETTINGS) {
+		Value value;
+		if (context.TryGetCurrentSetting(compat::SettingKey(setting.name), value) && !value.IsNull()) {
+			config.*setting.field = static_cast<size_t>(value.GetValue<uint64_t>());
+		}
+	}
+}
+
+} // namespace duckdb

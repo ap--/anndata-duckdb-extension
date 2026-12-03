@@ -320,3 +320,61 @@ query I
 SELECT COUNT(*) FROM anndata_scan_varp('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad', 'correlations');
 ----
 250
+
+# =============================================================================
+# Test 20: Remote I/O settings - tiny blocks and cache, so that reads span many blocks, coalesced read-ahead
+# requests and evictions, must still return exactly what the local file holds
+# =============================================================================
+
+statement ok
+SET VARIABLE local_x = (SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT]
+                        FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad'));
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+statement ok
+SET anndata_http_cache_size = 262144;
+
+statement ok
+SET anndata_http_prefetch_on_open = 0;
+
+statement ok
+SET anndata_http_concurrency = 3;
+
+statement ok
+SET anndata_http_readahead_streams = 1;
+
+query I
+SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT] = getvariable('local_x')
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+true
+
+# A changed setting opens the file again with it, rather than reusing the cached handle
+statement ok
+SET anndata_http_max_readahead = 65536;
+
+query I
+SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT] = getvariable('local_x')
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+true
+
+statement ok
+RESET anndata_http_block_size;
+
+statement ok
+RESET anndata_http_cache_size;
+
+statement ok
+RESET anndata_http_prefetch_on_open;
+
+statement ok
+RESET anndata_http_concurrency;
+
+statement ok
+RESET anndata_http_readahead_streams;
+
+statement ok
+RESET anndata_http_max_readahead;
