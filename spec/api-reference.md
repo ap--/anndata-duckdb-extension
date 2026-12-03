@@ -71,15 +71,21 @@ Direct table functions for scanning AnnData components without attaching. All fu
 
 #### anndata_scan_obs
 ```sql
-SELECT * FROM anndata_scan_obs('path' [, schema_mode := 'intersection']);
+SELECT * FROM anndata_scan_obs('path' [, schema_mode := 'intersection'] [, obs_idx := [...]]);
 ```
 Returns observation (cell) metadata with obs_idx and all metadata columns.
 
 **Parameters:**
 - `path`: File path or glob pattern (e.g., `'data/*.h5ad'`, `'s3://bucket/*.h5ad'`)
 - `schema_mode` (named, optional): `'intersection'` (default) or `'union'`
+- `obs_idx` (named, optional): `LIST(BIGINT)` of cells to read from each file. Order and duplicates do not
+  matter; `NULL` or `[]` reads nothing; an index past a file's cells is an error.
 
 When using a glob pattern, a `_file_name` column is added to identify the source file for each row.
+
+WHERE filters on a categorical or boolean column (`=`, `IN`, `LIKE`, `IS NULL`, ...) are evaluated once per file
+on the categories, and the other columns are read only for the matching rows; `EXPLAIN` shows them as
+`Filtered Columns`. The same holds for `anndata_scan_var` and `anndata_scan_raw_var`.
 
 #### anndata_scan_var
 ```sql

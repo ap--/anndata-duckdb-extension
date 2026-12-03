@@ -428,7 +428,8 @@ statement ok
 RESET anndata_remote_io;
 
 # =============================================================================
-# Test 23: obs/var scans of a remote file in small units (chunk indexes parsed, each unit's chunks prefetched)
+# Test 23: obs/var scans of a remote file in small units (chunk indexes parsed, each unit's chunks prefetched),
+# with filters and obs_idx :=
 # return what the local file holds
 # =============================================================================
 
@@ -466,6 +467,33 @@ SELECT string_agg(cell_type, ',' ORDER BY obs_idx) = (SELECT string_agg(cell_typ
 FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_categorical.h5ad');
 ----
 true
+
+# Filters on categoricals and obs_idx := read only the matching rows of the remote file
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL)
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad', obs_idx := [99, 0, 50, 51])
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad') WHERE obs_idx IN (99, 0, 50, 51))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad') WHERE obs_idx IN (99, 0, 50, 51)
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad', obs_idx := [99, 0, 50, 51]))
+);
+----
+0
 
 statement ok
 RESET anndata_debug_frame_unit_rows;

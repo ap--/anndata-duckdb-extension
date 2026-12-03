@@ -79,6 +79,8 @@ public:
 		// Categorical: the categories, followed by a NULL entry at null_code for missing and NULL categories
 		buffer_ptr<DictionaryEntry> dictionary;
 		sel_t null_code = 0;
+		// A dataset of h5py booleans (an HDF5 enum): ReadFrameCodes reads it as codes 0 (False) and 1 (True)
+		bool bool_codes = false;
 		// Remote files: where the chunks of data and mask are (IndexFrameColumns), to prefetch a unit's rows
 		struct ChunkIndex {
 			bool valid = false;
@@ -97,8 +99,13 @@ public:
 	//! Rows [offset, offset + count) of a column that is not categorical, into result: a FLAT vector of the scan's
 	//! type with room for count rows
 	void ReadFrameSlab(FrameColumn &column, idx_t offset, idx_t count, Vector &result);
-	//! Rows [offset, offset + count) of a categorical column, as indexes into its dictionary
+	//! The listed rows (sorted) of a column that is not categorical, into result (room for rows.size() rows)
+	void ReadFrameSlab(FrameColumn &column, const std::vector<idx_t> &rows, Vector &result);
+	//! Rows [offset, offset + count) of a categorical column, as indexes into its dictionary, or of a bool_codes
+	//! column, as 0 and 1
 	void ReadFrameCodes(FrameColumn &column, idx_t offset, idx_t count, std::vector<sel_t> &codes);
+	//! The listed rows (sorted) of a categorical or bool_codes column, as ReadFrameCodes
+	void ReadFrameCodes(FrameColumn &column, const std::vector<idx_t> &rows, std::vector<sel_t> &codes);
 	//! Before opening the columns of a scan: fetches the members of the columns that are groups (categorical,
 	//! nullable) concurrently, and has the HTTP driver track a read-ahead stream per dataset read (remote files)
 	void PrepareFrameScan(const std::string &frame_path, const std::vector<std::string> &original_names);
@@ -109,6 +116,13 @@ public:
 	//! those rows ask for them one at a time. Returns the row up to which they are fetched.
 	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi,
 	                        idx_t max_bytes);
+	//! Remote files, for listed rows (sorted, from row_lo, known up to rows_hi: obs_idx := or those a filter left):
+	//! when the ones in [row_lo, row_min_hi) need at least half the range's chunk bytes, fetches as the range
+	//! overload (the rows are spread over the range, and likely over the rows after it too). Otherwise fetches their
+	//! chunks and those of the listed rows after them, up to rows_hi, while the bytes stay within max_bytes.
+	//! Returns the row up to which the rows' chunks are fetched.
+	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, const idx_t *rows, idx_t row_count,
+	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes);
 
 	// Read data
 	void ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);
@@ -402,6 +416,10 @@ private:
 	// in a VARCHAR vector, and are cast for anything else.
 	void ReadDatasetRange(const std::string &dataset_path, Vector &result, idx_t offset, idx_t count);
 	void ReadDatasetRange(hid_t dataset_id, Vector &result, idx_t offset, idx_t count);
+	// The listed rows (sorted) of an open 1-D dataset
+	void ReadDatasetRows(hid_t dataset_id, Vector &result, const std::vector<idx_t> &rows);
+	// The `count` elements file_space selects of an open 1-D dataset, as ReadDatasetRange converts them
+	void ReadDatasetSelection(hid_t dataset_id, hid_t file_space, Vector &result, idx_t count);
 
 	// Path-parameterized helpers for var/varm (shared between main and raw)
 	size_t GetVarCountAtPath(const std::string &var_path, const std::string &x_path);

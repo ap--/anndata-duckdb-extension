@@ -241,6 +241,26 @@ string AnndataScanner::GetAnndataInfo(const string &path) {
 }
 
 // Table function implementations for .obs table
+// obs_idx := [...]: sorted, unique rows; NULL selects none (as obs_idx = ANY(NULL) would)
+static vector<idx_t> ParseObsIdx(const Value &value) {
+	vector<idx_t> rows;
+	const vector<Value> none;
+	const auto &entries = value.IsNull() ? none : ListValue::GetChildren(value);
+	for (auto &entry : entries) {
+		if (entry.IsNull()) {
+			continue;
+		}
+		auto row = entry.GetValue<int64_t>();
+		if (row < 0) {
+			throw InvalidInputException("obs_idx must not be negative, got %lld", row);
+		}
+		rows.push_back(static_cast<idx_t>(row));
+	}
+	std::sort(rows.begin(), rows.end());
+	rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+	return rows;
+}
+
 unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFunctionBindInput &input,
                                                  vector<LogicalType> &return_types, compat::BindColumnNames &names) {
 	string file_pattern = input.inputs[0].GetValue<string>();
@@ -314,6 +334,25 @@ unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFu
 		bind_data->column_names = compat::BindColumnNamesToStrings(names);
 		bind_data->original_names = original_names_vec;
 		bind_data->column_types = return_types;
+	}
+
+	auto obs_idx = input.named_parameters.find("obs_idx");
+	if (obs_idx != input.named_parameters.end()) {
+		bind_data->has_obs_idx = true;
+		bind_data->obs_idx = ParseObsIdx(obs_idx->second);
+		if (!bind_data->obs_idx.empty()) {
+			// Every listed row must exist in every file
+			idx_t n_files = bind_data->is_multi_file ? bind_data->file_paths.size() : 1;
+			for (idx_t i = 0; i < n_files; i++) {
+				idx_t rows =
+				    bind_data->is_multi_file ? bind_data->harmonized_schema.file_row_counts[i] : bind_data->row_count;
+				if (bind_data->obs_idx.back() >= rows) {
+					throw InvalidInputException(
+					    "obs_idx %llu is out of range: %s has %llu cells", bind_data->obs_idx.back(),
+					    bind_data->is_multi_file ? bind_data->file_paths[i] : bind_data->file_path, rows);
+				}
+			}
+		}
 	}
 
 	return std::move(bind_data);
@@ -2762,8 +2801,22 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		         "(0-based position) followed by the obs columns, including the _index cell-id column. path is a "
 		         "file, an s3:// or http(s):// URL, or a glob such as 'samples/*.h5ad', which adds a _file_name "
 		         "column; schema_mode ('intersection' by default, or 'union') sets how columns that differ between "
-		         "globbed files are combined.",
+		         "globbed files are combined. Only the columns a query uses are read. WHERE filters on a categorical "
+		         "or boolean column (=, IN, IS NULL, LIKE, ...) are evaluated once on its categories, and only the "
+		         "matching rows of the other columns are read.",
 		         "SELECT * FROM anndata_scan_obs('data.h5ad');");
+
+		// obs_idx: only the listed cells (a separate overload, so that an omitted and a NULL obs_idx differ)
+		TableFunction obs_rows_func("anndata_scan_obs", {LogicalType::VARCHAR}, nullptr, AnndataScanner::ObsBind);
+		obs_rows_func.name = "anndata_scan_obs";
+		SetFrameScanCallbacks(obs_rows_func, FrameScanKind::OBS);
+		AddSchemaModeParameter(obs_rows_func);
+		obs_rows_func.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::LIST(LogicalType::BIGINT));
+		docs.Add(obs_rows_func, {"path"},
+		         "Scan the obs DataFrame like anndata_scan_obs(path), reading only the cells listed in obs_idx "
+		         "(0-based rows of each file; order and duplicates do not matter), as anndata_scan_x_long does. A NULL "
+		         "list reads no cells.",
+		         "SELECT * FROM anndata_scan_obs('data.h5ad', obs_idx := [0, 5, 7]);");
 		docs.Register(loader);
 	}
 

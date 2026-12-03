@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/planner/expression.hpp"
 #include "duckdb_compat.hpp"
 #include "h5_reader_multithreaded.hpp"
 #include "schema_harmonizer.hpp"
@@ -144,6 +145,14 @@ struct AnndataBindData : public TableFunctionData {
 
 	// For info scanning
 	bool is_info_scan = false;
+
+	// anndata_scan_obs(..., obs_idx := [...]): the rows read from every file (sorted, unique)
+	bool has_obs_idx = false;
+	vector<idx_t> obs_idx;
+	// obs/var scans: WHERE filters that reference one column (pushdown_complex_filter), as (column, filter with the
+	// column replaced by BoundReferenceExpression 0). They stay in the plan; a scan evaluates them once per file on
+	// a categorical or boolean column's possible values, and reads only the rows whose codes pass.
+	vector<std::pair<column_t, unique_ptr<Expression>>> column_filters;
 
 	AnndataBindData(const string &path) : file_path(path), row_count(0), column_count(0) {
 	}

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **WHERE filters on categorical and boolean obs/var columns are pushed into the scan**, and
+  **`anndata_scan_obs(..., obs_idx := [...])` reads only the listed cells.**
+  - A filter on one such column (`=`, `IN`, `LIKE`, `IS NULL`, `coalesce`, ...) is evaluated once per file on
+    the categories. Each 64K-row unit reads the filter columns first, skips the unit when nothing matches, and
+    reads the other columns only for the matching rows. `EXPLAIN` lists them as `Filtered Columns`.
+  - `obs_idx :=` takes a `LIST(BIGINT)` for each file of a glob; `NULL` or `[]` reads nothing.
+  - Remote files prefetch only the chunks holding the selected rows, unless those are most of a unit's.
+  - Census-like obs sorted by dataset, one dataset's cells (2.5%), 4 columns over a 90 ms link: 2.71 s and
+    43 MB → 2.34 s and 23 MB; locally 0.24 s → 0.11 s.
 - **Remote reads can be diagnosed from SQL.**
   - `CALL enable_logging('HTTP')` now logs every range request of the extension's HTTP/S3 client as an `HTTP`
     entry in `duckdb_logs`, in httpfs's format. Before, the extension's requests did not appear at all.

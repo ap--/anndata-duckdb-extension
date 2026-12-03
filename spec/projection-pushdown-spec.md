@@ -195,6 +195,39 @@ link (191 MB file, obs after X): 2 categorical columns 9.1 s → 3.1 s, the two 
 all 136 columns 9.4 s → 9.5 s. Reading all columns is still dominated by the global heap collections of each
 column's categories, one round trip each, which only decoding the chunks outside HDF5 can find in advance.
 
+### Filters and `obs_idx :=` in the obs/var scan
+
+A CELLxGENE query rarely wants every cell: `WHERE cell_type = '...'`, `WHERE is_primary_data`, or the cells of
+one dataset. The filter used to run in DuckDB after every row of every projected column had been read.
+
+- **Filters on categorical and boolean columns are pushed into the scan** (`pushdown_complex_filter`): a
+  non-volatile expression over one such column, without parameters or subqueries. Pushed filters stay in the
+  plan as well, so the scan only has to drop rows that no filter could keep.
+- **Evaluated once per file on the column's code domain**, not per row: the categories plus NULL (categorical),
+  or false/true (an HDF5 enum boolean, read as VARCHAR `'True'`/`'False'`). DuckDB's `ExpressionExecutor`
+  selects the accepted codes, so `=`, `IN`, `LIKE`, `IS NULL`, `coalesce` and `NOT` all work, and an expression
+  that fails on a category prunes nothing.
+- **Per unit, the filter columns' codes are read first.** A unit without a match ends there. Otherwise the
+  other columns read only the kept rows (`H5Sselect_elements`): fewer strings are decoded and fewer global-heap
+  collections fetched. `EXPLAIN` lists the pushed columns as `Filtered Columns`.
+- **`obs_idx := [...]`** (keyword-only, `anndata_scan_obs` only) reads only the listed cells of each file. As
+  with `anndata_scan_x_long`, `NULL` or `[]` reads nothing, and an index past a file's rows is an error.
+  Units start at the next listed row, so gaps between listed rows cost nothing; `EXPLAIN` shows
+  `Rows Read: N listed`.
+- **Remote prefetch of listed rows** (`PrefetchFrameRows` over a row list): when a unit's rows need at least
+  half of its chunk bytes, the unit is prefetched as a dense one, with the read-ahead over further units (the
+  matches are spread out, and the next unit likely looks the same). Otherwise only the chunks holding listed
+  rows are fetched: for `obs_idx :=` also those of the rows listed after the unit, within the 4 MiB budget; for
+  rows a filter left, only the unit's, because the later units' matches are not known yet.
+
+400k cells, obs after X, 90 ms latency, 30 MB/s per connection. With `dataset_id` sorted (as Census sorts cells
+by dataset), reading `_index`, `observation_joinid` and two floats for one dataset (2.5% of the cells) took
+2.71 s and 43 MB unpushed, and takes 2.34 s and 23 MB (16 MB of which is the prefetch at open); `main` took
+8.7 s. Locally 0.24 s → 0.11 s. With uniformly random codes every chunk holds a match, so nothing can be skipped
+and the result is the same as unpushed (4.3 s vs 4.4 s, one extra round trip for reading the filter column
+first). `obs_idx :=` with 5 cells reads 32 MB instead of the full scan's 44 MB, in the same 3.15 s, as the
+categories' global heaps (one round trip per column) dominate both.
+
 ## Performance Impact
 
 ### Before (No Projection Pushdown)

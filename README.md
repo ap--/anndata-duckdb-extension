@@ -306,6 +306,19 @@ SELECT * FROM anndata_scan_x('data.h5ad');
 SELECT * FROM anndata_scan_x('data.h5ad', 'gene_symbols');
 ```
 
+#### Selecting Cells
+
+WHERE filters on categorical and boolean columns are evaluated on the categories, once per file. The scan then
+reads the other columns only for the matching rows, and skips stretches of cells without a match:
+
+```sql
+SELECT _index, observation_joinid FROM anndata_scan_obs('data.h5ad')
+WHERE dataset_id = '...' AND cell_type IN ('B cell', 'T cell') AND is_primary_data = 'True';
+
+-- Only some cells, by position (each file of a glob)
+SELECT * FROM anndata_scan_obs('data.h5ad', obs_idx := [0, 17, 4711]);
+```
+
 #### Expression Matrices in Long Form
 
 Wide form needs one column per gene, which doesn't scale to tens of thousands of genes. `anndata_scan_x_long`
