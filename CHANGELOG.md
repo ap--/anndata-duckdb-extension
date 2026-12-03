@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     corrupt chunk names the dataset and its file offset.
   - 98M entries, 8 threads: local 1.66 s → 0.35 s; over a 90 ms, 30 MB/s-per-connection link 6.0 s → 2.4 s
     (2.0 s with 16 threads), the same with every third cell selected.
+- **`anndata_scan_x_long`'s units read only the selected cells' elements** when the chunk reader reads them:
+  a unit's rows are read as runs into compact buffers, so only the chunks under them are fetched and decoded,
+  each once, and selected rows join a unit however far apart they are (by selected elements, not by span).
+  Before, a unit read everything between its rows across gaps of up to 64K elements. 8.4 % of 100k cells,
+  scattered, 8 threads: 0.59 s → 0.24 s locally.
 - **The categories and string columns of remote obs/var frames are fetched in one round per unit**, not a round
   trip per column: their heap IDs are decoded past HDF5 to find the global heap collections. 400k cells × 130
   categorical columns over a 90 ms link: 20 columns 3.2 s → 2.1 s, all columns 8.5 s → 5.0 s.

@@ -404,11 +404,15 @@ static void CheckIndptrRange(const XLongFile &file, idx_t major, idx_t lo, idx_t
 }
 
 //! Groups the selected majors at positions [pos_begin, pos_end) into units: consecutive majors share a read
-//! while the gap between them stays small and the read stays near TARGET_UNIT_ELEMENTS
+//! while the read stays near TARGET_UNIT_ELEMENTS. Read through HDF5, a unit reads the elements between its
+//! majors too, so majors join only across small gaps; read past HDF5 (planned arrays), a unit reads only its
+//! majors' elements, the chunks under them, so any gap is free and the selected elements count.
 static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool merge_gaps) {
+	const bool planned = file.layout.indices_plan && file.layout.data_plan;
 	XLongUnit unit;
 	bool open = false;
 	idx_t previous_hi = 0;
+	idx_t selected = 0;
 	for (idx_t pos = pos_begin; pos < pos_end; pos++) {
 		idx_t major = file.MajorAt(pos);
 		idx_t lo, hi;
@@ -417,11 +421,14 @@ static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool mer
 			CheckIndptrRange(file, major, lo, hi, previous_hi);
 		}
 		previous_hi = hi;
-		if (open && (merge_gaps ? lo - unit.elem_hi <= MAX_GAP_ELEMENTS : lo == unit.elem_hi) &&
-		    hi - unit.elem_lo <= TARGET_UNIT_ELEMENTS) {
+		bool joins = planned ? selected + (hi - lo) <= TARGET_UNIT_ELEMENTS
+		                     : (merge_gaps ? lo - unit.elem_hi <= MAX_GAP_ELEMENTS : lo == unit.elem_hi) &&
+		                           hi - unit.elem_lo <= TARGET_UNIT_ELEMENTS;
+		if (open && joins) {
 			unit.major_hi = major + 1;
 			unit.pos_hi = pos + 1;
 			unit.elem_hi = hi;
+			selected += hi - lo;
 			continue;
 		}
 		if (open) {
@@ -433,11 +440,30 @@ static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool mer
 		unit.pos_hi = pos + 1;
 		unit.elem_lo = lo;
 		unit.elem_hi = hi;
+		selected = hi - lo;
 		open = true;
 	}
 	if (open) {
 		file.units.push_back(unit);
 	}
+}
+
+//! A unit's runs of consecutive elements: its majors' element ranges, joined where they touch
+static vector<std::pair<idx_t, idx_t>> UnitRuns(const XLongFile &file, const XLongUnit &unit) {
+	vector<std::pair<idx_t, idx_t>> runs;
+	for (idx_t pos = unit.pos_lo; pos < unit.pos_hi; pos++) {
+		idx_t lo, hi;
+		file.ElementRange(file.MajorAt(pos), lo, hi);
+		if (lo == hi) {
+			continue;
+		}
+		if (!runs.empty() && runs.back().second == lo) {
+			runs.back().second = hi;
+		} else {
+			runs.emplace_back(lo, hi);
+		}
+	}
+	return runs;
 }
 
 static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindData &bind_data, idx_t file_idx) {
@@ -545,9 +571,14 @@ struct XLongLocalState : public LocalTableFunctionState {
 	std::shared_ptr<H5RawSource> fetched;
 	vector<int64_t> indices;
 	vector<data_t> values;
-	//! Emission cursor: the selection position, and the element within its major (INVALID_INDEX: its start)
+	//! Whether indices and values hold only the unit's majors' elements, one major after another (read past
+	//! HDF5), rather than all of [elem_lo, elem_hi)
+	bool compact = false;
+	//! Emission cursor: the selection position, and the element within its major (INVALID_INDEX: its start); with
+	//! compact buffers, where the position's major starts in them
 	idx_t pos = 0;
 	idx_t elem = DConstants::INVALID_INDEX;
+	idx_t compact_offset = 0;
 	//! Targets for columns the query does not project
 	vector<int64_t> scratch_obs;
 	vector<int64_t> scratch_var;
@@ -573,8 +604,8 @@ static unique_ptr<LocalTableFunctionState> XLongInitLocal(ExecutionContext &cont
 
 //! Stored bytes of a unit's indices and data, when they are read past HDF5
 static uint64_t UnitStoredBytes(const XLongFile &file, const XLongUnit &unit) {
-	return H5ArrayStoredBytes(*file.layout.indices_plan, unit.elem_lo, unit.elem_hi) +
-	       H5ArrayStoredBytes(*file.layout.data_plan, unit.elem_lo, unit.elem_hi);
+	auto runs = UnitRuns(file, unit);
+	return H5ArrayStoredBytes(*file.layout.indices_plan, runs) + H5ArrayStoredBytes(*file.layout.data_plan, runs);
 }
 
 //! Hands the next unit to state; false when every file is done. A remote file read past HDF5 hands out consecutive
@@ -630,9 +661,10 @@ static bool ClaimUnit(ClientContext &context, const XLongBindData &bind_data, XL
 	if (!state.queued.empty()) {
 		// Outside the claim lock: other threads claim while this one fetches
 		state.queued_file = state.file;
-		vector<std::pair<idx_t, idx_t>> ranges {{state.unit.elem_lo, state.unit.elem_hi}};
+		auto ranges = UnitRuns(*state.file, state.unit);
 		for (auto &queued : state.queued) {
-			ranges.emplace_back(queued.first.elem_lo, queued.first.elem_hi);
+			auto runs = UnitRuns(*state.file, queued.first);
+			ranges.insert(ranges.end(), runs.begin(), runs.end());
 		}
 		state.fetched = state.file->reader->PrefetchSparseElements(state.file->layout, ranges);
 	}
@@ -645,12 +677,18 @@ static void LoadUnit(XLongLocalState &state) {
 	if (file.layout.format == MatrixLayout::Format::DENSE) {
 		// Whole rows [major_lo, major_hi), so elem_lo (major_lo * n_var) is where the values start
 		file.reader->ReadDenseRows(file.layout, unit.major_lo, unit.major_hi, state.values);
+		state.compact = false;
+	} else if (file.layout.indices_plan && file.layout.data_plan) {
+		file.reader->ReadSparseRuns(file.layout, UnitRuns(file, unit), state.indices, state.values,
+		                            state.fetched.get());
+		state.compact = true;
 	} else {
-		file.reader->ReadSparseElements(file.layout, unit.elem_lo, unit.elem_hi, state.indices, state.values,
-		                                state.fetched.get());
+		file.reader->ReadSparseElements(file.layout, unit.elem_lo, unit.elem_hi, state.indices, state.values);
+		state.compact = false;
 	}
 	state.pos = unit.pos_lo;
 	state.elem = DConstants::INVALID_INDEX;
+	state.compact_offset = 0;
 	state.loaded = true;
 }
 
@@ -669,16 +707,18 @@ static idx_t EmitEntries(XLongLocalState &state, int64_t *obs_out, int64_t *var_
 		idx_t major = file.MajorAt(state.pos);
 		idx_t lo, hi;
 		file.ElementRange(major, lo, hi);
+		// Where element lo of this major is in the buffers
+		idx_t base = state.compact ? state.compact_offset : lo - unit.elem_lo;
 		idx_t k = state.elem == DConstants::INVALID_INDEX ? lo : state.elem;
 		for (; k < hi && count < STANDARD_VECTOR_SIZE; k++) {
-			T value = values[k - unit.elem_lo];
+			T value = values[base + (k - lo)];
 			if (value == T(0)) {
 				continue;
 			}
-			idx_t minor = dense ? k - lo : static_cast<idx_t>(state.indices[k - unit.elem_lo]);
+			idx_t minor = dense ? k - lo : static_cast<idx_t>(state.indices[base + (k - lo)]);
 			if (minor >= n_minor) {
 				throw InvalidInputException("Sparse matrix '%s' in %s stores index %lld, outside its %llu %s",
-				                            file.layout.path, file.path, state.indices[k - unit.elem_lo], n_minor,
+				                            file.layout.path, file.path, state.indices[base + (k - lo)], n_minor,
 				                            csc ? "rows" : "columns");
 			}
 			if (csc && !file.RowSelected(minor)) {
@@ -694,6 +734,7 @@ static idx_t EmitEntries(XLongLocalState &state, int64_t *obs_out, int64_t *var_
 		} else {
 			state.pos++;
 			state.elem = DConstants::INVALID_INDEX;
+			state.compact_offset += hi - lo;
 		}
 	}
 	return count;

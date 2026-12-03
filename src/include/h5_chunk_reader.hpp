@@ -77,11 +77,12 @@ struct H5ArrayRead {
 };
 
 //! Performs the reads: fetches all their chunks at once (concurrently for remote files), then decodes them on this
-//! thread
+//! thread, each chunk once however many of the reads it serves
 void H5ReadArrays(const std::vector<H5ArrayRead> &reads, H5RawSource &source);
 
-//! The bytes reading elements [lo, hi) of a planned array fetches: its stored chunks there, or its contiguous bytes
-uint64_t H5ArrayStoredBytes(const H5ArrayPlan &plan, idx_t lo, idx_t hi);
+//! The bytes reading the element ranges (sorted, not overlapping) of a planned array fetches: the distinct stored
+//! chunks they overlap, or their contiguous bytes
+uint64_t H5ArrayStoredBytes(const H5ArrayPlan &plan, const std::vector<std::pair<idx_t, idx_t>> &ranges);
 
 //! A source that serves the ranges that several later H5ReadArrays need, fetched ahead at once (Fetch), and passes
 //! any others to `inner`: one round of requests for several batches of reads

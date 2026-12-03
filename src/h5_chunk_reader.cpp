@@ -607,14 +607,20 @@ static void CollectRanges(const std::vector<H5ArrayRead> &reads, std::vector<std
 	}
 }
 
-uint64_t H5ArrayStoredBytes(const H5ArrayPlan &plan, idx_t lo, idx_t hi) {
-	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+uint64_t H5ArrayStoredBytes(const H5ArrayPlan &plan, const std::vector<std::pair<idx_t, idx_t>> &ranges) {
+	std::vector<H5ArrayRead> reads;
+	reads.reserve(ranges.size());
+	for (auto &range : ranges) {
+		reads.push_back({&plan, range.first, MinValue(range.second, plan.length), PhysicalType::UINT8, nullptr});
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> stored;
 	std::vector<std::vector<const H5Chunk *>> read_chunks;
 	std::vector<idx_t> first_range;
-	CollectRanges({{&plan, lo, MinValue(hi, plan.length), PhysicalType::UINT8, nullptr}}, ranges, read_chunks,
-	              first_range);
+	CollectRanges(reads, stored, read_chunks, first_range);
+	std::sort(stored.begin(), stored.end());
+	stored.erase(std::unique(stored.begin(), stored.end()), stored.end());
 	uint64_t bytes = 0;
-	for (auto &range : ranges) {
+	for (auto &range : stored) {
 		bytes += range.second;
 	}
 	return bytes;
@@ -661,51 +667,111 @@ void H5PrefetchedSource::ReadRanges(const std::vector<std::pair<uint64_t, uint64
 }
 
 void H5ReadArrays(const std::vector<H5ArrayRead> &reads, H5RawSource &source) {
+	// The reads by plan and first element. A chunked plan's reads share the distinct chunks they overlap, each
+	// fetched and decoded once: the runs of rows of a unit often hold a few elements of each chunk.
+	std::vector<idx_t> order(reads.size());
+	for (idx_t i = 0; i < reads.size(); i++) {
+		order[i] = i;
+	}
+	std::sort(order.begin(), order.end(), [&](idx_t a, idx_t b) {
+		return reads[a].plan != reads[b].plan ? reads[a].plan < reads[b].plan : reads[a].lo < reads[b].lo;
+	});
+	struct Group {
+		const H5ArrayPlan *plan;
+		idx_t first_read;
+		idx_t end_read;
+		std::vector<const H5Chunk *> chunks;
+		idx_t first_range;
+	};
+	std::vector<Group> groups;
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	std::vector<std::vector<const H5Chunk *>> read_chunks;
-	std::vector<idx_t> first_range;
-	CollectRanges(reads, ranges, read_chunks, first_range);
+	std::vector<idx_t> contiguous_range(reads.size(), DConstants::INVALID_INDEX);
+	for (idx_t i = 0; i < order.size();) {
+		auto &plan = *reads[order[i]].plan;
+		idx_t j = i;
+		while (j < order.size() && reads[order[j]].plan == &plan) {
+			j++;
+		}
+		Group group {&plan, i, j, {}, 0};
+		for (idx_t k = i; k < j; k++) {
+			auto &read = reads[order[k]];
+			if (read.hi <= read.lo) {
+				continue;
+			}
+			if (read.hi > plan.length) {
+				throw InvalidInputException("Elements [%llu, %llu) are outside '%s', which has %llu", read.lo, read.hi,
+				                            plan.path, plan.length);
+			}
+			if (plan.chunk_elements == 0) {
+				if (plan.address != HADDR_UNDEF) {
+					contiguous_range[order[k]] = ranges.size();
+					ranges.emplace_back(plan.address + read.lo * plan.element_size,
+					                    (read.hi - read.lo) * plan.element_size);
+				}
+				continue;
+			}
+			idx_t first = read.lo / plan.chunk_elements * plan.chunk_elements;
+			auto it = std::lower_bound(plan.chunks.begin(), plan.chunks.end(), first,
+			                           [](const H5Chunk &chunk, idx_t offset) { return chunk.offset[0] < offset; });
+			for (; it != plan.chunks.end() && it->offset[0] < read.hi; ++it) {
+				if (group.chunks.empty() || it->offset[0] > group.chunks.back()->offset[0]) {
+					group.chunks.push_back(&*it);
+				}
+			}
+		}
+		if (plan.chunk_elements > 0) {
+			group.first_range = ranges.size();
+			for (auto chunk : group.chunks) {
+				ranges.emplace_back(chunk->address, chunk->size);
+			}
+			groups.push_back(std::move(group));
+		}
+		i = j;
+	}
 	std::vector<std::vector<uint8_t>> raw;
 	source.ReadRanges(ranges, raw);
 
-	std::vector<uint8_t> scratch;
+	auto width_of = [](const H5ArrayRead &read) {
+		return read.plan->kind == H5ArrayPlan::Kind::RAW ? read.plan->element_size : GetTypeIdSize(read.type);
+	};
 	for (idx_t r = 0; r < reads.size(); r++) {
 		auto &read = reads[r];
-		auto &plan = *read.plan;
 		if (read.hi <= read.lo) {
 			continue;
 		}
-		auto width = plan.kind == H5ArrayPlan::Kind::RAW ? plan.element_size : GetTypeIdSize(read.type);
-		auto element_size = plan.element_size;
-		if (plan.chunk_elements == 0) {
-			if (plan.address == HADDR_UNDEF) {
-				memset(read.out, 0, (read.hi - read.lo) * width);
-			} else {
-				Convert(plan, raw[first_range[r]].data(), read.hi - read.lo, read.type, read.out);
-			}
-			continue;
+		if (contiguous_range[r] != DConstants::INVALID_INDEX) {
+			Convert(*read.plan, raw[contiguous_range[r]].data(), read.hi - read.lo, read.type, read.out);
+		} else {
+			// Elements no stored chunk holds are zeros
+			memset(read.out, 0, (read.hi - read.lo) * width_of(read));
 		}
-		// Elements no stored chunk holds are zeros
-		idx_t filled = read.lo;
-		for (idx_t i = 0; i < read_chunks[r].size(); i++) {
-			auto &chunk = *read_chunks[r][i];
-			auto &data = raw[first_range[r] + i];
+	}
+	std::vector<uint8_t> scratch;
+	for (auto &group : groups) {
+		auto &plan = *group.plan;
+		idx_t next_read = group.first_read;
+		for (idx_t c = 0; c < group.chunks.size(); c++) {
+			auto &chunk = *group.chunks[c];
+			auto &data = raw[group.first_range + c];
 			idx_t start = chunk.offset[0];
-			idx_t begin = MaxValue(read.lo, start);
-			idx_t end = MinValue(read.hi, start + plan.chunk_elements);
-			if (begin > filled) {
-				memset(read.out + (filled - read.lo) * width, 0, (begin - filled) * width);
-			}
+			idx_t end = start + plan.chunk_elements;
 			DecodeChunk(plan, chunk, data, scratch);
-			if (data.size() < (end - start) * element_size) {
-				ThrowCorruptChunk(plan, chunk, "decodes to fewer bytes than its elements take");
+			while (next_read < group.end_read && reads[order[next_read]].hi <= start) {
+				next_read++;
 			}
-			Convert(plan, data.data() + (begin - start) * element_size, end - begin, read.type,
-			        read.out + (begin - read.lo) * width);
-			filled = end;
-		}
-		if (filled < read.hi) {
-			memset(read.out + (filled - read.lo) * width, 0, (read.hi - filled) * width);
+			for (idx_t k = next_read; k < group.end_read && reads[order[k]].lo < end; k++) {
+				auto &read = reads[order[k]];
+				if (read.hi <= start) {
+					continue;
+				}
+				idx_t begin = MaxValue(read.lo, start);
+				idx_t stop = MinValue(read.hi, end);
+				if (data.size() < (stop - start) * plan.element_size) {
+					ThrowCorruptChunk(plan, chunk, "decodes to fewer bytes than its elements take");
+				}
+				Convert(plan, data.data() + (begin - start) * plan.element_size, stop - begin, read.type,
+				        read.out + (begin - read.lo) * width_of(read));
+			}
 		}
 	}
 }
@@ -724,7 +790,7 @@ void H5ReadArrays(const std::vector<H5ArrayRead> &, H5RawSource &) {
 	throw InternalException("H5ReadArrays is not available in this build");
 }
 
-uint64_t H5ArrayStoredBytes(const H5ArrayPlan &, idx_t, idx_t) {
+uint64_t H5ArrayStoredBytes(const H5ArrayPlan &, const std::vector<std::pair<idx_t, idx_t>> &) {
 	return 0;
 }
 

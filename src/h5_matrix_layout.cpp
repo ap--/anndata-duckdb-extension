@@ -286,6 +286,34 @@ H5ReaderMultithreaded::PrefetchSparseElements(const MatrixLayout &layout,
 	return std::move(fetched);
 }
 
+void H5ReaderMultithreaded::ReadSparseRuns(const MatrixLayout &layout, const std::vector<std::pair<idx_t, idx_t>> &runs,
+                                           std::vector<int64_t> &indices, std::vector<data_t> &values,
+                                           H5RawSource *fetched) {
+	if (!layout.indices_plan || !layout.data_plan || !raw_source) {
+		throw InternalException("ReadSparseRuns of arrays that are not planned");
+	}
+	idx_t count = 0;
+	for (auto &run : runs) {
+		count += run.second - run.first;
+	}
+	auto width = GetTypeIdSize(layout.value_type.InternalType());
+	indices.resize(count);
+	values.resize(count * width);
+	std::vector<H5ArrayRead> reads;
+	reads.reserve(2 * runs.size());
+	idx_t offset = 0;
+	for (auto &run : runs) {
+		reads.push_back({layout.indices_plan.get(), run.first, run.second, PhysicalType::INT64,
+		                 reinterpret_cast<data_ptr_t>(indices.data() + offset)});
+		reads.push_back({layout.data_plan.get(), run.first, run.second, layout.value_type.InternalType(),
+		                 values.data() + offset * width});
+		offset += run.second - run.first;
+	}
+	// Past HDF5 and its lock: threads fetch and decode at once
+	RemoteLogScope log(log_context);
+	H5ReadArrays(reads, fetched ? *fetched : *raw_source);
+}
+
 void H5ReaderMultithreaded::ReadSparseElements(const MatrixLayout &layout, idx_t lo, idx_t hi,
                                                std::vector<int64_t> &indices, std::vector<data_t> &values,
                                                H5RawSource *fetched) {
@@ -293,12 +321,7 @@ void H5ReaderMultithreaded::ReadSparseElements(const MatrixLayout &layout, idx_t
 	indices.resize(count);
 	values.resize(count * GetTypeIdSize(layout.value_type.InternalType()));
 	if (layout.indices_plan && layout.data_plan && raw_source) {
-		// Past HDF5 and its lock: threads fetch and decode at once
-		RemoteLogScope log(log_context);
-		H5ReadArrays(
-		    {{layout.indices_plan.get(), lo, hi, PhysicalType::INT64, reinterpret_cast<data_ptr_t>(indices.data())},
-		     {layout.data_plan.get(), lo, hi, layout.value_type.InternalType(), values.data()}},
-		    fetched ? *fetched : *raw_source);
+		ReadSparseRuns(layout, {{lo, hi}}, indices, values, fetched);
 		return;
 	}
 	auto h5_lock = Lock();

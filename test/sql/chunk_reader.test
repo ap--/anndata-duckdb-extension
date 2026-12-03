@@ -288,6 +288,49 @@ SELECT count(*), count(*) FILTER (WHERE value = 7) FROM anndata_scan_x_long('tes
 ----
 2949	193
 
+# A scattered selection across several units: each unit reads only its rows' elements, the chunks under them
+statement ok
+SET VARIABLE rows = (SELECT list(obs_idx) FROM anndata_scan_obs('test/data/test_large_sparse.h5ad')
+                     WHERE obs_idx % 7 = 3 OR obs_idx % 11 = 0);
+
+statement ok
+SET anndata_chunk_reader = false;
+
+statement ok
+CREATE TABLE ref_scattered AS
+SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('rows'));
+
+statement ok
+RESET anndata_chunk_reader;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('rows'))
+     EXCEPT ALL SELECT * FROM ref_scattered)
+    UNION ALL
+    (SELECT * FROM ref_scattered
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('rows')))
+);
+----
+0
+
+statement ok
+SET threads = 1;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('rows'))
+     EXCEPT ALL SELECT * FROM ref_scattered)
+    UNION ALL
+    (SELECT * FROM ref_scattered
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := getvariable('rows')))
+);
+----
+0
+
+statement ok
+SET threads = 4;
+
 # A chunk whose checksum does not match is an error that says where
 statement error
 SELECT count(*) FROM anndata_scan_x_long('test/data/test_corrupt_chunk.h5ad');

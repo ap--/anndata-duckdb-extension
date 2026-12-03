@@ -324,7 +324,11 @@ public:
 	// if given (PrefetchSparseElements).
 	void ReadSparseElements(const MatrixLayout &layout, idx_t lo, idx_t hi, std::vector<int64_t> &indices,
 	                        std::vector<data_t> &values, H5RawSource *fetched = nullptr);
-	// With planned arrays: fetches what ReadSparseElements of each element range will read, at once; null without
+	// With planned arrays: the elements of the runs [lo, hi) (sorted, not overlapping) one after another, past
+	// HDF5, from `fetched` if given. Only the chunks under the runs are fetched, each decoded once.
+	void ReadSparseRuns(const MatrixLayout &layout, const std::vector<std::pair<idx_t, idx_t>> &runs,
+	                    std::vector<int64_t> &indices, std::vector<data_t> &values, H5RawSource *fetched = nullptr);
+	// With planned arrays: fetches what ReadSparseRuns of these element ranges will read, at once; null without
 	// plans. For a remote file, one round of requests for several units.
 	std::shared_ptr<H5RawSource> PrefetchSparseElements(const MatrixLayout &layout,
 	                                                    const std::vector<std::pair<idx_t, idx_t>> &ranges);

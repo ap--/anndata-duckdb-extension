@@ -92,6 +92,21 @@ Each file is planned into **units**: contiguous element ranges that one thread r
 anndata/h5py chunk sparse arrays in ~10-20K elements, so merging gaps below a few chunks costs no extra
 decompression or request.
 
+When the chunk reader reads `indices` and `data` (planned arrays, see below), units are chunk-aware instead:
+
+- **A unit reads only its majors' elements**: its runs of touching element ranges, one after another into
+  compact buffers (`ReadSparseRuns`; `EmitEntries` tracks where each major starts in them). Only the chunks under
+  the runs are fetched, and each once, however many runs it serves.
+- **So gaps are free**, and selected majors join a unit until it holds `TARGET_UNIT_ELEMENTS` selected elements,
+  however far apart they are. A unit no longer reads (and decompresses) the unselected elements between its rows.
+- **A remote claim's estimate and prefetch** (several units in one round) count only the chunks under the runs.
+- A chunk on the boundary of two units is still decoded by both: with 512K-element units and 4-8K-element chunks,
+  1-2 % more decoding.
+
+8.4 % of 100k cells (98M entries), 8 threads: scattered locally 0.59 s → 0.24 s; over a 90 ms link 2.19 s →
+1.95 s (requests merge across gaps below 64 KiB, so few bytes are skipped). Selections in contiguous clusters
+were split at their gaps before and are unchanged.
+
 Threads claim units in file order (one global counter), and every chunk carries its unit's batch index
 (`get_partition_data`). That keeps insertion order, for example for `CREATE TABLE AS` and `COPY`, while
 scanning in parallel. A file's plan (reader, indptr, units) is shared by the threads working on it and freed
