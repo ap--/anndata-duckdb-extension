@@ -168,6 +168,10 @@ bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats);
 // reads `file`. Call with HDF5's lock held.
 bool PrefetchRemoteExtents(hid_t file, const std::vector<std::pair<uint64_t, uint64_t>> &ranges);
 
+// Has the HTTP driver of `file` (if it reads it) track at least `streams` sequential read streams. Call with HDF5's
+// lock held.
+void SetRemoteReadaheadStreams(hid_t file, size_t streams);
+
 // Reads bytes of `file` through the HTTP driver's caches (fetching what they lack); false if another driver reads
 // it or the read failed. Call with HDF5's lock held.
 bool ReadRemoteRange(hid_t file, uint64_t offset, size_t size, void *buf);

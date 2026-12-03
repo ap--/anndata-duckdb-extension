@@ -46,6 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     later, smaller one overlaps, and evicts least recently used first, so that a wide frame's later prefetches
     don't evict the headers fetched for it before HDF5 reads them.
   - 400k cells × 130 columns at 90 ms latency: `DESCRIBE` 5.7 s → 1.7 s, a 2-column scan 9.1 s → 2.1 s.
+- **The obs/var scan reads in large slabs, in parallel, and returns categorical columns as dictionary vectors.**
+  It read 2,048 rows of every column at a time, reopening each dataset (so a chunk was decompressed several
+  times), and copied a category string per row.
+  - Units of 64K rows are read by several threads, in file order; each column of a unit is one read through a
+    dataset handle that stays open.
+  - A categorical column is a dictionary vector over its categories (still VARCHAR).
+  - Remote files: the chunk indexes of the projected columns are read up front, and each unit's chunks, for all
+    columns at once, in one concurrent batch.
+  - 400k cells × 130 columns: a local 4-column scan 1.41 s → 0.14 s; over a 90 ms link 2 columns 9.1 s → 3.1 s.
 - **Remote I/O is configurable, and read-ahead adapts to the link** (`anndata_http_*` settings). The block size
   (1 MiB), cache size (64 MiB per file), prefetch on open (16 MiB), request concurrency (8), read-ahead streams
   (4) and the read-ahead window cap were compile-time constants.

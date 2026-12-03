@@ -47,6 +47,8 @@ private:
 
 //! The address of the object header of the object at `path`, or HADDR_UNDEF
 haddr_t H5ObjectHeaderAddress(hid_t file, const std::string &path);
+//! The address of the object header of an open object, or HADDR_UNDEF
+haddr_t H5ObjectHeaderAddress(hid_t object);
 
 //! One message of an object header
 struct H5HeaderMessage {
@@ -57,6 +59,7 @@ struct H5HeaderMessage {
 //! Object header message types used here
 enum : uint16_t {
 	H5_MSG_LINK = 0x0006,
+	H5_MSG_LAYOUT = 0x0008,
 	H5_MSG_ATTRIBUTE = 0x000C,
 	H5_MSG_CONTINUATION = 0x0010,
 	H5_MSG_SYMBOL_TABLE = 0x0011,
@@ -76,6 +79,33 @@ bool H5ReadObjectHeader(H5RawReader &reader, uint64_t address, std::vector<H5Hea
 //! `messages` to `collections`: h5py writes string attributes, such as AnnData's encoding-type, that way
 void H5AttributeHeapCollections(const std::vector<H5HeaderMessage> &messages, uint8_t sizeof_addr, uint8_t sizeof_size,
                                 std::vector<uint64_t> &collections);
+
+//! Where a dataset's elements are stored, from its layout message: contiguous at one address, or chunked with a
+//! version 1 B-tree chunk index (layout version 3, what h5py writes by default). Other layouts are UNSUPPORTED.
+struct H5DatasetLayout {
+	enum class Kind : uint8_t { UNSUPPORTED, CONTIGUOUS, CHUNKED_BTREE1 };
+	Kind kind = Kind::UNSUPPORTED;
+	uint64_t address = 0; // contiguous data, or the B-tree's root node
+	uint64_t size = 0;    // contiguous: bytes
+	//! Chunked: chunk extent per dimension in elements, then the element size (as in the layout message)
+	std::vector<uint32_t> chunk_dims;
+};
+bool H5ReadLayout(const std::vector<H5HeaderMessage> &messages, uint8_t sizeof_addr, uint8_t sizeof_size,
+                  H5DatasetLayout &layout);
+
+//! A stored chunk: its first element per dimension, where it is in the file and how many bytes it takes there
+//! (after filters), and the filters it skipped (bit i: filter i of the pipeline)
+struct H5Chunk {
+	std::vector<uint64_t> offset;
+	uint64_t address = 0;
+	uint32_t size = 0;
+	uint32_t filter_mask = 0;
+};
+
+//! The chunk indexes (v1 B-trees) of several chunked datasets, read a level at a time, each level's nodes
+//! concurrently. Each result is sorted by chunk offset; false where a dataset's index could not be read.
+std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
+                                     std::vector<std::vector<H5Chunk>> &chunks);
 
 //! Fetches the object headers of the members of the groups whose object headers are at `group_addresses`, level by
 //! level, each level's reads concurrently: the groups' headers; their symbol table B-tree nodes and local heaps;

@@ -87,6 +87,9 @@ void RegisterAnndataSettings(DBConfig &config) {
 		config.AddExtensionOption(setting.name, setting.description, LogicalType::UBIGINT,
 		                          Value::UBIGINT(defaults.*setting.field), SIZE_VALIDATORS[index++]);
 	}
+	config.AddExtensionOption("anndata_debug_frame_unit_rows",
+	                          "For testing: rows per unit of an obs/var scan (0: the default, 65536).",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption(REMOTE_IO_SETTING,
 	                          "How the anndata extension reads remote .h5ad files: 'curl' (its own HTTP/S3 client, the "
 	                          "default) or 'duckdb' (DuckDB's file system, so httpfs's settings, secrets, logging and "

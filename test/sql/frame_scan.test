@@ -1,0 +1,106 @@
+# name: test/sql/frame_scan.test
+# description: The obs/var scan in units: slabs, dictionary-encoded categorical columns, threads and file order
+# group: [sql]
+
+require anndata
+
+# References, scanned as one unit per file (the default unit is 64K rows)
+statement ok
+CREATE TABLE ref_obs AS SELECT * FROM anndata_scan_obs('test/data/test_small.h5ad');
+
+statement ok
+CREATE TABLE ref_var AS SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad');
+
+statement ok
+CREATE TABLE ref_cat AS SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad');
+
+statement ok
+CREATE TABLE ref_union AS SELECT * FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', schema_mode := 'union');
+
+# Units of 7 rows (not a multiple of the vector size), read by 4 threads
+statement ok
+SET anndata_debug_frame_unit_rows = 7;
+
+statement ok
+SET threads = 4;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_small.h5ad') EXCEPT ALL SELECT * FROM ref_obs)
+    UNION ALL
+    (SELECT * FROM ref_obs EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_small.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad') EXCEPT ALL SELECT * FROM ref_var)
+    UNION ALL
+    (SELECT * FROM ref_var EXCEPT ALL SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') EXCEPT ALL SELECT * FROM ref_cat)
+    UNION ALL
+    (SELECT * FROM ref_cat EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', schema_mode := 'union')
+     EXCEPT ALL SELECT * FROM ref_union)
+    UNION ALL
+    (SELECT * FROM ref_union
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', schema_mode := 'union'))
+);
+----
+0
+
+# Units keep the file order across threads and files
+statement ok
+CREATE TABLE ordered AS SELECT _file_name, obs_idx FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad');
+
+query I
+SELECT count(*) FROM (
+    SELECT _file_name || lpad(obs_idx::VARCHAR, 6, '0') AS k,
+           lag(_file_name || lpad(obs_idx::VARCHAR, 6, '0')) OVER (ORDER BY rowid) AS prev
+    FROM ordered
+) WHERE k <= prev;
+----
+0
+
+# Categorical columns are dictionary vectors over the categories: grouping, comparing and NULL categories
+query I
+SELECT count(*) FROM (
+    SELECT cell_type, count(*) AS n FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') GROUP BY ALL
+    EXCEPT
+    SELECT cell_type, count(*) FROM ref_cat GROUP BY ALL
+);
+----
+0
+
+query I
+SELECT count(*) FROM anndata_scan_obs('test/data/test_small.h5ad') WHERE cell_type = (SELECT min(cell_type) FROM ref_obs);
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM anndata_scan_var('test/data/test_nullable.h5ad') WHERE sym IS NULL;
+----
+1
+
+# A unit covering only part of a vector, and a projection of the categorical alone
+query I
+SELECT string_agg(cell_type, ',' ORDER BY obs_idx) = (SELECT string_agg(cell_type, ',' ORDER BY obs_idx) FROM ref_cat)
+FROM anndata_scan_obs('test/data/test_large_categorical.h5ad');
+----
+true
+
+statement ok
+RESET anndata_debug_frame_unit_rows;

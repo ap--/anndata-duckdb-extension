@@ -115,6 +115,26 @@ bool H5RawReader::Read(uint64_t offset, uint64_t size, std::vector<uint8_t> &out
 #endif
 }
 
+haddr_t H5ObjectHeaderAddress(hid_t object) {
+#if H5_VERSION_GE(1, 12, 0)
+	H5O_info2_t info;
+	if (H5Oget_info3(object, &info, H5O_INFO_BASIC) < 0) {
+		return HADDR_UNDEF;
+	}
+	haddr_t address = HADDR_UNDEF;
+	if (H5VLnative_token_to_addr(object, info.token, &address) < 0) {
+		return HADDR_UNDEF;
+	}
+	return address;
+#else
+	H5O_info_t info;
+	if (H5Oget_info(object, &info) < 0) {
+		return HADDR_UNDEF;
+	}
+	return info.addr;
+#endif
+}
+
 haddr_t H5ObjectHeaderAddress(hid_t file, const std::string &path) {
 #if H5_VERSION_GE(1, 12, 0)
 	H5O_info2_t info;
@@ -333,6 +353,142 @@ void H5AttributeHeapCollections(const std::vector<H5HeaderMessage> &messages, ui
 }
 
 //===--------------------------------------------------------------------===//
+// Dataset layouts and chunk indexes
+//===--------------------------------------------------------------------===//
+
+bool H5ReadLayout(const std::vector<H5HeaderMessage> &messages, uint8_t sizeof_addr, uint8_t sizeof_size,
+                  H5DatasetLayout &layout) {
+	for (auto &message : messages) {
+		if (message.type != H5_MSG_LAYOUT) {
+			continue;
+		}
+		Cursor cursor(message.data);
+		auto version = cursor.Uint(1);
+		auto layout_class = cursor.Uint(1);
+		if (version != 3 && version != 4) {
+			return false;
+		}
+		if (layout_class == 1) {
+			// Contiguous: address, size
+			layout.address = cursor.Uint(sizeof_addr);
+			layout.size = cursor.Uint(sizeof_size);
+			if (!cursor.ok || !IsDefined(layout.address, sizeof_addr)) {
+				return false; // not allocated (never written): HDF5 reads fill values
+			}
+			layout.kind = H5DatasetLayout::Kind::CONTIGUOUS;
+			return true;
+		}
+		if (layout_class != 2 || version != 3) {
+			return false; // compact data, or a version 4 chunk index (fixed/extensible array, v2 B-tree, ...)
+		}
+		// Chunked, version 3: dimensionality (rank + 1), B-tree address, then 4-byte dimension sizes
+		auto dimensionality = cursor.Uint(1);
+		layout.address = cursor.Uint(sizeof_addr);
+		layout.chunk_dims.clear();
+		for (uint64_t i = 0; i < dimensionality; i++) {
+			layout.chunk_dims.push_back(static_cast<uint32_t>(cursor.Uint(4)));
+		}
+		if (!cursor.ok || dimensionality < 2 || !IsDefined(layout.address, sizeof_addr)) {
+			return false;
+		}
+		layout.kind = H5DatasetLayout::Kind::CHUNKED_BTREE1;
+		return true;
+	}
+	return false;
+}
+
+std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
+                                     std::vector<std::vector<H5Chunk>> &chunks) {
+	std::vector<bool> ok(layouts.size(), false);
+	chunks.assign(layouts.size(), {});
+	if (!reader.Valid()) {
+		return ok;
+	}
+	const uint8_t sizeof_addr = reader.SizeofAddr();
+	struct Node {
+		uint64_t address;
+		size_t dataset;
+	};
+	std::vector<Node> level;
+	for (size_t d = 0; d < layouts.size(); d++) {
+		if (layouts[d].kind == H5DatasetLayout::Kind::CHUNKED_BTREE1) {
+			level.push_back({layouts[d].address, d});
+			ok[d] = true;
+		}
+	}
+	// Room for a node of the default 64 entries (K = 32) of a 1-D dataset; larger nodes are read again in full
+	constexpr uint64_t NODE_PREFETCH = 4096;
+	for (size_t depth = 0; !level.empty() && depth < 32; depth++) {
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		ranges.reserve(level.size());
+		for (auto &node : level) {
+			ranges.emplace_back(node.address, NODE_PREFETCH);
+		}
+		reader.Prefetch(ranges);
+		std::vector<Node> next_level;
+		for (auto &node : level) {
+			if (!ok[node.dataset]) {
+				continue;
+			}
+			// "TREE", type 1 (raw data chunks), level, entries used, siblings, then key/child pairs and a last key.
+			// A key: chunk size (4), filter mask (4), then the chunk's offset in each dimension (8 bytes each).
+			const size_t dimensionality = layouts[node.dataset].chunk_dims.size();
+			const size_t key_size = 8 + 8 * dimensionality;
+			std::vector<uint8_t> buffer;
+			bool read = reader.Read(node.address, NODE_PREFETCH, buffer);
+			Cursor cursor(buffer);
+			if (!read || !cursor.Signature("TREE") || cursor.Uint(1) != 1) {
+				ok[node.dataset] = false;
+				continue;
+			}
+			auto node_level = cursor.Uint(1);
+			auto entries = cursor.Uint(2);
+			cursor.Skip(size_t(2) * sizeof_addr);
+			uint64_t needed = cursor.pos + entries * (key_size + sizeof_addr) + key_size;
+			if (needed > buffer.size()) {
+				size_t pos = cursor.pos;
+				if (!reader.Read(node.address, needed, buffer) || buffer.size() < needed) {
+					ok[node.dataset] = false;
+					continue;
+				}
+				cursor = Cursor(buffer, pos);
+			}
+			for (uint64_t i = 0; i < entries && cursor.ok; i++) {
+				H5Chunk chunk;
+				chunk.size = static_cast<uint32_t>(cursor.Uint(4));
+				chunk.filter_mask = static_cast<uint32_t>(cursor.Uint(4));
+				for (size_t dim = 0; dim < dimensionality; dim++) {
+					chunk.offset.push_back(cursor.Uint(8));
+				}
+				chunk.offset.pop_back(); // the element-size dimension, always 0
+				chunk.address = cursor.Uint(sizeof_addr);
+				if (!cursor.ok || !IsDefined(chunk.address, sizeof_addr)) {
+					break;
+				}
+				if (node_level > 0) {
+					next_level.push_back({chunk.address, node.dataset});
+				} else {
+					chunks[node.dataset].push_back(std::move(chunk));
+				}
+			}
+			if (!cursor.ok) {
+				ok[node.dataset] = false;
+			}
+		}
+		level = std::move(next_level);
+	}
+	for (size_t d = 0; d < layouts.size(); d++) {
+		if (!ok[d]) {
+			chunks[d].clear();
+			continue;
+		}
+		std::sort(chunks[d].begin(), chunks[d].end(),
+		          [](const H5Chunk &a, const H5Chunk &b) { return a.offset < b.offset; });
+	}
+	return ok;
+}
+
+//===--------------------------------------------------------------------===//
 // Group members
 //===--------------------------------------------------------------------===//
 
@@ -466,7 +622,7 @@ std::vector<std::vector<uint64_t>> H5PrefetchGroupMembers(H5RawReader &reader,
 			}
 			auto level = cursor.Uint(1);
 			auto entries = cursor.Uint(2);
-			cursor.Skip(2 * sizeof_addr);
+			cursor.Skip(size_t(2) * sizeof_addr);
 			uint64_t needed = cursor.pos + entries * (sizeof_size + sizeof_addr) + sizeof_size;
 			if (needed > buffer.size()) {
 				size_t pos = cursor.pos;

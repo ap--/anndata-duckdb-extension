@@ -984,11 +984,30 @@ public:
 				requests.push_back(range);
 			}
 		}
-		FetchConcurrently(requests, config_.concurrency * EXTENT_CONCURRENCY,
-		                  [&](size_t index, const std::vector<uint8_t> &data) {
-			                  StoreExtent(requests[index].first,
-			                              std::vector<uint8_t>(data.data(), data.data() + requests[index].second));
-		                  });
+		// A range of a block or more (chunks merged across small gaps) is cached as blocks, like any data read:
+		// the extent cache is for small scattered ranges, and large ones would evict each other there
+		std::vector<std::pair<uint64_t, uint64_t>> small;
+		std::vector<std::pair<uint64_t, uint64_t>> large;
+		for (auto &request : requests) {
+			(request.second >= cache_.GetBlockSize() ? large : small).push_back(request);
+		}
+		if (!large.empty()) {
+			PrefetchRanges(large);
+		}
+		FetchConcurrently(
+		    small, config_.concurrency * EXTENT_CONCURRENCY, [&](size_t index, const std::vector<uint8_t> &data) {
+			    StoreExtent(small[index].first, std::vector<uint8_t>(data.data(), data.data() + small[index].second));
+		    });
+	}
+
+	// Tracks at least `streams` sequential read streams (at most 256): a scan reading many datasets in turn, such as
+	// the columns of a dataframe, would otherwise restart the read-ahead of each whenever it returns to it
+	void EnsureReadaheadStreams(size_t streams) {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		streams = std::min<size_t>(streams, 256);
+		if (streams > streams_.size()) {
+			streams_.resize(streams);
+		}
 	}
 
 	void GetStats(RemoteFileStats &stats) const {
@@ -2038,6 +2057,13 @@ bool PrefetchRemoteExtents(hid_t file, const std::vector<std::pair<uint64_t, uin
 		client->PrefetchExtents(ranges);
 	}
 	return true;
+}
+
+void SetRemoteReadaheadStreams(hid_t file, size_t streams) {
+	auto client = GetHttpClient(file);
+	if (client) {
+		client->EnsureReadaheadStreams(streams);
+	}
 }
 
 bool ReadRemoteRange(hid_t file, uint64_t offset, size_t size, void *buf) {

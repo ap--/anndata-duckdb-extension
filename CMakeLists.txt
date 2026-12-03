@@ -158,6 +158,7 @@ endif()
 
 set(EXTENSION_SOURCES
     src/anndata_extension.cpp
+    src/anndata_frame_scan.cpp
     src/anndata_logging.cpp
     src/anndata_scanner.cpp
     src/anndata_settings.cpp

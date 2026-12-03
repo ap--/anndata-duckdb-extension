@@ -4,6 +4,10 @@
 #include "h5_handles.hpp"
 #include "h5_file_cache.hpp"
 #include "anndata_logging.hpp"
+#include "h5_format.hpp"
+#if __has_include("duckdb/common/vector/dictionary_vector.hpp")
+#include "duckdb/common/vector/dictionary_vector.hpp"
+#endif
 #include <hdf5.h>
 #include <string>
 #include <vector>
@@ -61,6 +65,50 @@ public:
 	// Name of the column that holds the index of the dataframe group at frame_path (AnnData's "_index"
 	// attribute, e.g. "_index" or "cell_id"); "" when the attribute is absent or frame_path is not a group
 	std::string GetDataFrameIndexColumn(const std::string &frame_path);
+
+	// One column of a dataframe (obs, var or raw/var), opened once for a scan: the datasets it reads stay open
+	// (each with its own chunk cache), and a categorical column's categories become a dictionary once. Shared by
+	// the threads that scan the file; destroy it before its reader.
+	struct FrameColumn {
+		enum class Kind : uint8_t { INDEX, DATASET, CATEGORICAL, NULLABLE, COMPOUND, NULL_COLUMN };
+		Kind kind = Kind::NULL_COLUMN;
+		std::string frame_path;
+		std::string name; // original (HDF5) name
+		hid_t data = -1;  // the dataset, a categorical's codes or a nullable's values
+		hid_t mask = -1;  // a nullable's mask
+		// Categorical: the categories, followed by a NULL entry at null_code for missing and NULL categories
+		buffer_ptr<DictionaryEntry> dictionary;
+		sel_t null_code = 0;
+		// Remote files: where the chunks of data and mask are (IndexFrameColumns), to prefetch a unit's rows
+		struct ChunkIndex {
+			bool valid = false;
+			uint64_t chunk_rows = 0;
+			std::vector<H5Chunk> chunks; // sorted by first row
+		};
+		ChunkIndex data_index;
+		ChunkIndex mask_index;
+
+		FrameColumn() = default;
+		FrameColumn(const FrameColumn &) = delete;
+		FrameColumn &operator=(const FrameColumn &) = delete;
+		~FrameColumn();
+	};
+	unique_ptr<FrameColumn> OpenFrameColumn(const std::string &frame_path, const std::string &original_name);
+	//! Rows [offset, offset + count) of a column that is not categorical, into result: a FLAT vector of the scan's
+	//! type with room for count rows
+	void ReadFrameSlab(FrameColumn &column, idx_t offset, idx_t count, Vector &result);
+	//! Rows [offset, offset + count) of a categorical column, as indexes into its dictionary
+	void ReadFrameCodes(FrameColumn &column, idx_t offset, idx_t count, std::vector<sel_t> &codes);
+	//! Before opening the columns of a scan: fetches the members of the columns that are groups (categorical,
+	//! nullable) concurrently, and has the HTTP driver track a read-ahead stream per dataset read (remote files)
+	void PrepareFrameScan(const std::string &frame_path, const std::vector<std::string> &original_names);
+	//! Remote files: reads the chunk indexes of the columns' datasets, all at once a B-tree level at a time
+	void IndexFrameColumns(const std::vector<FrameColumn *> &columns);
+	//! Remote files: fetches the chunks that hold rows [row_lo, row_min_hi) of the columns' datasets, and of the
+	//! rows after them up to row_max_hi while the bytes stay within max_bytes, concurrently, before the reads of
+	//! those rows ask for them one at a time. Returns the row up to which they are fetched.
+	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi,
+	                        idx_t max_bytes);
 
 	// Read data
 	void ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);
@@ -353,6 +401,7 @@ private:
 	// harmonized) to. HDF5 enums (h5py booleans) fill a BOOLEAN vector directly, become "True"/"False"
 	// in a VARCHAR vector, and are cast for anything else.
 	void ReadDatasetRange(const std::string &dataset_path, Vector &result, idx_t offset, idx_t count);
+	void ReadDatasetRange(hid_t dataset_id, Vector &result, idx_t offset, idx_t count);
 
 	// Path-parameterized helpers for var/varm (shared between main and raw)
 	size_t GetVarCountAtPath(const std::string &var_path, const std::string &x_path);

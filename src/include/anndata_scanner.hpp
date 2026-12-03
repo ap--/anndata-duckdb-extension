@@ -20,17 +20,20 @@ unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const s
 // anndata_scan_x_long (anndata_x_long.cpp); one overload without and one with the obs_idx parameter
 TableFunction GetAnndataScanXLongFunction(bool with_obs_idx);
 
+// The parallel, projected scan of anndata_scan_obs, anndata_scan_var and anndata_scan_raw_var
+// (anndata_frame_scan.cpp): sets the scan, init, partition and cardinality callbacks of `function`
+enum class FrameScanKind : uint8_t { OBS, VAR, RAW_VAR };
+void SetFrameScanCallbacks(TableFunction &function, FrameScanKind kind);
+
 class AnndataScanner {
 public:
 	// Table function for scanning .obs table
 	static unique_ptr<FunctionData> ObsBind(ClientContext &context, TableFunctionBindInput &input,
 	                                        vector<LogicalType> &return_types, compat::BindColumnNames &names);
-	static void ObsScan(ClientContext &context, TableFunctionInput &data, DataChunk &output);
 
 	// Table function for scanning .var table
 	static unique_ptr<FunctionData> VarBind(ClientContext &context, TableFunctionBindInput &input,
 	                                        vector<LogicalType> &return_types, compat::BindColumnNames &names);
-	static void VarScan(ClientContext &context, TableFunctionInput &data, DataChunk &output);
 
 	// Table function for scanning X matrix
 	static unique_ptr<FunctionData> XBind(ClientContext &context, TableFunctionBindInput &input,
@@ -73,7 +76,6 @@ public:
 
 	static unique_ptr<FunctionData> RawVarBind(ClientContext &context, TableFunctionBindInput &input,
 	                                           vector<LogicalType> &return_types, compat::BindColumnNames &names);
-	static void RawVarScan(ClientContext &context, TableFunctionInput &data, DataChunk &output);
 
 	static unique_ptr<FunctionData> RawVarmBind(ClientContext &context, TableFunctionBindInput &input,
 	                                            vector<LogicalType> &return_types, compat::BindColumnNames &names);

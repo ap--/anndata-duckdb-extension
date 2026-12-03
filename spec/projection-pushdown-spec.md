@@ -169,6 +169,32 @@ it is read, and a column without them reads as NULL.
 For remote files, binding a wide frame also used to cost a round trip or more per column; see
 [remote-file-access-spec.md](remote-file-access-spec.md#prefetching-hdf5-metadata).
 
+### The obs/var scan (`anndata_frame_scan.cpp`)
+
+It read 2,048 rows of every column per vector, opening (and closing) each dataset every time, so HDF5's chunk
+cache was dropped and a chunk of 8K codes was decompressed four times; and every row of a categorical column
+copied its category string. Now:
+
+- **Units of 64K rows**, claimed by threads in file order; the unit's index is the chunks' batch index, so
+  insertion order holds (`CREATE TABLE AS`, `COPY`). A glob's files are units of one sequence.
+- **Each projected column of a unit is one read** into a slab vector (whole HDF5 chunks, 1–8K rows in
+  CELLxGENE files), and the unit's vectors are zero-copy slices of the slabs.
+- **Datasets stay open** for the scan (`FrameColumn`), with a 4 MiB chunk cache each, so the chunk a unit
+  boundary splits is decompressed once.
+- **Categorical columns are dictionary vectors** over a reusable dictionary of the categories (plus a NULL
+  entry), built once per file: the codes become the selection, and no string is copied per row. The type stays
+  VARCHAR, and DuckDB can hash or compare the dictionary once instead of per row.
+- **Remote files:** opening a file prefetches the members of the projected categorical and nullable groups,
+  then reads the chunk indexes (v1 B-trees) of all projected datasets a level at a time (`h5_format.cpp`). Each
+  unit then fetches the chunks of all its columns in one concurrent batch, extended over further units while they
+  stay under 4 MiB, so a narrow projection takes one round trip for many units. The HTTP driver also tracks a
+  read-ahead stream per projected dataset (`SetRemoteReadaheadStreams`).
+
+400k cells × 130 categorical columns, local file: a 4-column scan took 1.41 s and takes 0.14 s. Over a 90 ms
+link (191 MB file, obs after X): 2 categorical columns 9.1 s → 3.1 s, the two string columns 9.0 s → 2.9 s,
+all 136 columns 9.4 s → 9.5 s. Reading all columns is still dominated by the global heap collections of each
+column's categories, one round trip each, which only decoding the chunks outside HDF5 can find in advance.
+
 ## Performance Impact
 
 ### Before (No Projection Pushdown)

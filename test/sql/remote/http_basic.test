@@ -426,3 +426,49 @@ SELECT COUNT(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_obsm_v
 
 statement ok
 RESET anndata_remote_io;
+
+# =============================================================================
+# Test 23: obs/var scans of a remote file in small units (chunk indexes parsed, each unit's chunks prefetched)
+# return what the local file holds
+# =============================================================================
+
+statement ok
+SET anndata_debug_frame_unit_rows = 7;
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_var('${ANNDATA_TEST_HTTP_ENDPOINT}/test_nullable.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_var('${ANNDATA_TEST_HTTP_ENDPOINT}/test_nullable.h5ad'))
+);
+----
+0
+
+query I
+SELECT string_agg(cell_type, ',' ORDER BY obs_idx) = (SELECT string_agg(cell_type, ',' ORDER BY obs_idx)
+                                                      FROM anndata_scan_obs('test/data/test_large_categorical.h5ad'))
+FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_categorical.h5ad');
+----
+true
+
+statement ok
+RESET anndata_debug_frame_unit_rows;
+
+statement ok
+RESET anndata_http_block_size;
