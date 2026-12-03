@@ -71,15 +71,22 @@ Direct table functions for scanning AnnData components without attaching. All fu
 
 #### anndata_scan_obs
 ```sql
-SELECT * FROM anndata_scan_obs('path' [, schema_mode := 'intersection']);
+SELECT * FROM anndata_scan_obs('path' [, schema_mode := 'intersection'] [, obs_idx := [...]]);
 ```
 Returns observation (cell) metadata with obs_idx and all metadata columns.
 
 **Parameters:**
 - `path`: File path or glob pattern (e.g., `'data/*.h5ad'`, `'s3://bucket/*.h5ad'`)
 - `schema_mode` (named, optional): `'intersection'` (default) or `'union'`
+- `obs_idx` (named, optional): a list of cells to read from each file, or a MAP from file (its path, or its
+  `_file_name`) to the cells to read from it, other files giving none. Order and duplicates do not matter;
+  `NULL` or `[]` reads nothing; an index past a file's cells is an error.
 
 When using a glob pattern, a `_file_name` column is added to identify the source file for each row.
+
+WHERE filters on a categorical or boolean column (`=`, `IN`, `LIKE`, `IS NULL`, ...) are evaluated once per file
+on the categories, and the other columns are read only for the matching rows; `EXPLAIN` shows them as
+`Filtered Columns`. The same holds for `anndata_scan_var` and `anndata_scan_raw_var`.
 
 #### anndata_scan_var
 ```sql
@@ -116,7 +123,8 @@ Returns an expression matrix in long form: one row per nonzero entry, (obs_idx, 
 **Parameters:**
 - `path`: File path, URL or glob pattern
 - `matrix` (named, optional): `'X'` (default), `'raw'` (raw/X) or `'layers/<name>'`
-- `obs_idx` (named, optional): rows to read within each file. A NULL list reads no rows, like an empty one.
+- `obs_idx` (named, optional): rows to read within each file, or a MAP from file (its path, or its name) to its
+  rows; files without a key are not opened. A NULL list reads no rows, like an empty one.
 
 WHERE filters on `obs_idx` (=, <, >, BETWEEN, IN with constants) also limit the rows read; `EXPLAIN` shows them as `Rows Read`. To select cells by obs metadata, collect their indices into a variable: `SET VARIABLE c = (SELECT list(obs_idx) FROM anndata_scan_obs('path') WHERE ...)`, then pass `obs_idx := getvariable('c')`.
 
@@ -227,6 +235,10 @@ Properties include:
 - `tables`: SQL-accessible tables (comma-separated)
 - `obsp_keys`: Available obsp matrices (comma-separated)
 - `varp_keys`: Available varp matrices (comma-separated)
+- `obs_index_column` / `var_index_column` (and `raw_var_index_column`): the obs/var column holding the cell and
+  gene ids, from the dataframe's `_index` attribute. It is `_index` unless the pandas index had a name when the
+  file was written (CELLxGENE files sometimes use `indx`); scans return it as an ordinary column under that name.
+  Omitted when the attribute is absent (older files).
 
 #### Example
 ```sql
@@ -260,6 +272,30 @@ WHERE property = 'n_obs';
 ```
 
 ## Configuration Parameters
+
+### Remote I/O Settings
+
+Sizes are in bytes. They apply to remote files opened after they are set
+([remote-file-access-spec.md](remote-file-access-spec.md#read-ahead)).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `anndata_http_block_size` | UBIGINT | 1048576 | Unit of fetching and caching |
+| `anndata_http_cache_size` | UBIGINT | 67108864 | Block cache per open file (at least two blocks) |
+| `anndata_http_prefetch_on_open` | UBIGINT | 16777216 | Fetched from the start of a file when it is opened; 0 turns it off |
+| `anndata_http_concurrency` | UBIGINT | 8 | Range requests in flight per file |
+| `anndata_http_readahead_streams` | UBIGINT | 4 | Sequential read streams tracked per file |
+| `anndata_http_max_readahead` | UBIGINT | 0 | Largest read-ahead window; 0 sizes it from the measured latency and throughput |
+| `anndata_remote_io` | VARCHAR | 'curl' | `'curl'`: the extension's HTTP/S3 client. `'duckdb'`: DuckDB's file system (httpfs settings, secrets, logging and caches apply; `gs://` works), slower |
+
+Timeouts and retries follow httpfs's `http_timeout`, `http_retries`, `http_retry_wait_ms`, `http_retry_backoff`
+and `http_retry_throttled_wait_ms` when httpfs is loaded, and the same defaults otherwise.
+
+`CALL enable_logging('HTTP')` logs each range request of the extension's client as an `HTTP` entry in
+`duckdb_logs`, in httpfs's format. `anndata_remote_stats()` returns one row per open remote file: `url`,
+`file_size`, `block_size`, `cache_size`, `cached_bytes`, `reads` and `cache_hit_reads` (HDF5's reads, and those
+the block cache served alone), `bytes_read`, `requests`, `bytes_fetched`, `retries`, `failed_reads`,
+`latency_ms`, `throughput_mb_s` (per connection) and `max_readahead`.
 
 ### Global Settings
 

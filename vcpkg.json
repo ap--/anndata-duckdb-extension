@@ -23,6 +23,10 @@
     {
       "name": "openssl",
       "platform": "!emscripten & !mingw"
+    },
+    {
+      "name": "zlib",
+      "platform": "!emscripten"
     }
   ]
 }

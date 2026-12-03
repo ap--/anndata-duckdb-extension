@@ -1,0 +1,87 @@
+# name: test/sql/anndata_settings.test
+# description: The anndata_http_* remote I/O settings
+# group: [sql]
+
+require anndata
+
+query II
+SELECT name, value FROM duckdb_settings() WHERE name LIKE 'anndata_http_%' ORDER BY name;
+----
+anndata_http_block_size	1048576
+anndata_http_cache_size	67108864
+anndata_http_concurrency	8
+anndata_http_max_readahead	0
+anndata_http_prefetch_on_open	16777216
+anndata_http_readahead_streams	4
+
+statement ok
+SET anndata_http_block_size = 65536;
+
+query I
+SELECT current_setting('anndata_http_block_size');
+----
+65536
+
+statement ok
+RESET anndata_http_block_size;
+
+query I
+SELECT current_setting('anndata_http_block_size');
+----
+1048576
+
+statement error
+SET anndata_http_block_size = 100;
+----
+anndata_http_block_size must be between 4096 and 1073741824, got 100
+
+statement error
+SET anndata_http_concurrency = 0;
+----
+anndata_http_concurrency must be between 1 and 1024, got 0
+
+statement error
+SET anndata_http_readahead_streams = 0;
+----
+anndata_http_readahead_streams must be between 1 and 1024, got 0
+
+query I
+SELECT current_setting('anndata_remote_io');
+----
+curl
+
+statement ok
+SET anndata_remote_io = 'DuckDB';
+
+query I
+SELECT current_setting('anndata_remote_io');
+----
+duckdb
+
+statement error
+SET anndata_remote_io = 'ftp';
+----
+anndata_remote_io must be 'curl' or 'duckdb', got 'ftp'
+
+statement ok
+RESET anndata_remote_io;
+
+statement error
+SELECT * FROM anndata_scan_obs('gs://bucket/data.h5ad');
+----
+gs:// URLs are read through DuckDB's file system
+
+# No remote file is open
+query I
+SELECT COUNT(*) FROM anndata_remote_stats();
+----
+0
+
+# Local files are not affected
+statement ok
+SET anndata_http_cache_size = 0;
+
+query I
+SELECT COUNT(*) FROM anndata_scan_obs('test/data/test_small.h5ad');
+----
+100

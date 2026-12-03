@@ -5,6 +5,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb_compat.hpp"
 #include "h5_file_cache.hpp"
+#include "anndata_settings.hpp"
 
 namespace duckdb {
 
@@ -101,6 +102,19 @@ inline bool GetS3ConfigFromSecrets(ClientContext &context, const string &path, H
 
 	// Fallback: try DuckDB global settings (set by load_aws_credentials() or SET commands)
 	return GetS3ConfigFromSettings(context, config);
+}
+
+// Everything needed to open `path`: the remote I/O settings of `context` and, for S3, credentials from the
+// secret manager or the s3_* settings
+inline H5FileCache::RemoteConfig GetRemoteConfig(ClientContext &context, const string &path) {
+	H5FileCache::RemoteConfig config;
+	if (!GetS3ConfigFromSecrets(context, path, config)) {
+		// Without credentials, nothing a partially matching secret held applies
+		config = H5FileCache::RemoteConfig();
+	}
+	ApplyRemoteIOSettings(context, config);
+	config.context = &context;
+	return config;
 }
 
 } // namespace duckdb

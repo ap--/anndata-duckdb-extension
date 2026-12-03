@@ -2,6 +2,7 @@
 #include "include/duckdb_compat.hpp"
 #include "include/s3_credentials.hpp"
 #include "include/glob_handler.hpp"
+#include "include/anndata_logging.hpp"
 #include "include/schema_harmonizer.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -13,11 +14,8 @@ namespace duckdb {
 
 // Helper function to create H5ReaderMultithreaded with S3 credentials if available
 unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const string &file_path) {
-	H5FileCache::RemoteConfig config;
-	if (GetS3ConfigFromSecrets(context, file_path, config)) {
-		return make_uniq<H5ReaderMultithreaded>(file_path, &config);
-	}
-	return make_uniq<H5ReaderMultithreaded>(file_path);
+	auto config = GetRemoteConfig(context, file_path);
+	return make_uniq<H5ReaderMultithreaded>(file_path, &config);
 }
 
 // Helper to parse schema_mode from named parameters
@@ -162,12 +160,8 @@ bool AnndataScanner::IsAnndataFile(ClientContext &context, const string &path) {
 	// For S3 URLs, get credentials from DuckDB's secret manager or global settings
 	// For remote files, let errors propagate so callers see the real error
 	try {
-		H5FileCache::RemoteConfig config;
-		if (GetS3ConfigFromSecrets(context, path, config)) {
-			H5ReaderMultithreaded reader(path, &config);
-			return reader.IsValidAnnData();
-		}
-		H5ReaderMultithreaded reader(path);
+		auto config = GetRemoteConfig(context, path);
+		H5ReaderMultithreaded reader(path, &config);
 		return reader.IsValidAnnData();
 	} catch (const IOException &e) {
 #ifdef __EMSCRIPTEN__
@@ -247,6 +241,93 @@ string AnndataScanner::GetAnndataInfo(const string &path) {
 }
 
 // Table function implementations for .obs table
+// A list of cells: sorted, unique rows; NULL selects none (as obs_idx = ANY(NULL) would)
+static vector<idx_t> ParseRowList(const Value &value) {
+	vector<idx_t> rows;
+	const vector<Value> none;
+	const auto &entries = value.IsNull() ? none : ListValue::GetChildren(value);
+	for (auto &entry : entries) {
+		if (entry.IsNull()) {
+			continue;
+		}
+		auto row = entry.GetValue<int64_t>();
+		if (row < 0) {
+			throw InvalidInputException("obs_idx must not be negative, got %lld", row);
+		}
+		rows.push_back(static_cast<idx_t>(row));
+	}
+	std::sort(rows.begin(), rows.end());
+	rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+	return rows;
+}
+
+idx_t ObsIdxSelection::Total(idx_t n_files) const {
+	if (!per_file) {
+		return rows.size() * n_files;
+	}
+	idx_t total = 0;
+	for (idx_t i = 0; i < n_files && i < file_rows.size(); i++) {
+		total += file_rows[i].size();
+	}
+	return total;
+}
+
+ObsIdxSelection ParseObsIdxSelection(const Value &value, const vector<string> &files) {
+	ObsIdxSelection selection;
+	if (value.IsNull()) {
+		return selection;
+	}
+	auto type_id = value.type().id();
+	if (type_id == LogicalTypeId::LIST) {
+		selection.rows = ParseRowList(value);
+		return selection;
+	}
+	if (type_id != LogicalTypeId::MAP) {
+		throw InvalidInputException("obs_idx must be a list of cells, or a MAP from file to its list of cells; got %s",
+		                            value.type().ToString());
+	}
+	selection.per_file = true;
+	selection.file_rows.resize(files.size());
+	for (auto &entry : MapValue::GetChildren(value)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (key_value[0].IsNull()) {
+			continue;
+		}
+		auto key = key_value[0].ToString();
+		// The file's path, or else its name, which must then be unique among the scan's files
+		idx_t match = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < files.size() && match == DConstants::INVALID_INDEX; i++) {
+			if (files[i] == key) {
+				match = i;
+			}
+		}
+		for (idx_t i = 0; i < files.size() && match == DConstants::INVALID_INDEX; i++) {
+			if (GlobHandler::GetBaseName(files[i]) != key) {
+				continue;
+			}
+			for (idx_t j = i + 1; j < files.size(); j++) {
+				if (GlobHandler::GetBaseName(files[j]) == key) {
+					throw InvalidInputException("obs_idx key '%s' names several of the scan's files (%s and %s): use "
+					                            "the file's path",
+					                            key, files[i], files[j]);
+				}
+			}
+			match = i;
+		}
+		if (match == DConstants::INVALID_INDEX) {
+			throw InvalidInputException("obs_idx key '%s' is not one of the scan's files", key);
+		}
+		auto rows = ParseRowList(key_value[1]);
+		auto &file_rows = selection.file_rows[match];
+		file_rows.insert(file_rows.end(), rows.begin(), rows.end());
+	}
+	for (auto &file_rows : selection.file_rows) {
+		std::sort(file_rows.begin(), file_rows.end());
+		file_rows.erase(std::unique(file_rows.begin(), file_rows.end()), file_rows.end());
+	}
+	return selection;
+}
+
 unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFunctionBindInput &input,
                                                  vector<LogicalType> &return_types, compat::BindColumnNames &names) {
 	string file_pattern = input.inputs[0].GetValue<string>();
@@ -322,90 +403,24 @@ unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFu
 		bind_data->column_types = return_types;
 	}
 
-	return std::move(bind_data);
-}
-
-void AnndataScanner::ObsScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = (AnndataBindData &)*data.bind_data;
-	auto &gstate = (AnndataGlobalState &)*data.global_state;
-
-	if (!bind_data.is_multi_file) {
-		// Single file mode - original logic
-		if (!gstate.h5_reader) {
-			gstate.h5_reader = CreateH5Reader(context, bind_data.file_path);
-		}
-
-		idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.row_count - gstate.current_row);
-		if (count == 0) {
-			return;
-		}
-
-		for (idx_t col = 0; col < bind_data.column_count; col++) {
-			auto &vec = output.data[col];
-			gstate.h5_reader->ReadObsColumn(bind_data.original_names[col], vec, gstate.current_row, count);
-		}
-
-		gstate.current_row += count;
-		compat::SetChunkCardinality(output, count);
-		return;
-	}
-
-	// Multi-file mode
-	if (!gstate.h5_reader) {
-		gstate.OpenCurrentFile(context, bind_data);
-	}
-
-	// Check if we've exhausted all files
-	if (gstate.current_file_idx >= bind_data.file_paths.size()) {
-		compat::SetChunkCardinality(output, 0);
-		return;
-	}
-
-	// Get rows remaining in current file
-	idx_t file_row_count = bind_data.harmonized_schema.file_row_counts[gstate.current_file_idx];
-	idx_t rows_remaining_in_file = file_row_count - gstate.current_row_in_file;
-
-	// If current file is exhausted, move to next
-	while (rows_remaining_in_file == 0) {
-		if (!gstate.AdvanceToNextFile(context, bind_data)) {
-			compat::SetChunkCardinality(output, 0);
-			return;
-		}
-		file_row_count = bind_data.harmonized_schema.file_row_counts[gstate.current_file_idx];
-		rows_remaining_in_file = file_row_count - gstate.current_row_in_file;
-	}
-
-	idx_t rows_to_read = MinValue<idx_t>(STANDARD_VECTOR_SIZE, rows_remaining_in_file);
-
-	// Read _file_name column (column 0 in multi-file mode)
-	auto &file_name_vec = output.data[0];
-	for (idx_t i = 0; i < rows_to_read; i++) {
-		compat::FlatVectorGetData<string_t>(file_name_vec)[i] =
-		    StringVector::AddString(file_name_vec, gstate.current_file_name);
-	}
-
-	// Read data columns with mapping
-	for (idx_t col = 0; col < bind_data.harmonized_schema.columns.size(); col++) {
-		idx_t output_col = col + 1; // +1 for _file_name
-		auto &vec = output.data[output_col];
-
-		int file_col_idx = gstate.current_column_mapping[col];
-		if (file_col_idx >= 0) {
-			// Column exists in this file - use per-file original name
-			gstate.h5_reader->ReadObsColumn(gstate.current_original_names[col], vec, gstate.current_row_in_file,
-			                                rows_to_read);
-		} else {
-			// Column doesn't exist - fill with NULL (union mode)
-			auto &validity = compat::FlatVectorValidity(vec);
-			for (idx_t i = 0; i < rows_to_read; i++) {
-				validity.SetInvalid(i);
+	auto obs_idx = input.named_parameters.find("obs_idx");
+	if (obs_idx != input.named_parameters.end()) {
+		bind_data->has_obs_idx = true;
+		vector<string> files = bind_data->is_multi_file ? bind_data->file_paths : vector<string> {bind_data->file_path};
+		bind_data->obs_idx = ParseObsIdxSelection(obs_idx->second, files);
+		// Every listed row must exist in its file
+		for (idx_t i = 0; i < files.size(); i++) {
+			auto &listed = bind_data->obs_idx.RowsOf(i);
+			idx_t rows =
+			    bind_data->is_multi_file ? bind_data->harmonized_schema.file_row_counts[i] : bind_data->row_count;
+			if (!listed.empty() && listed.back() >= rows) {
+				throw InvalidInputException("obs_idx %llu is out of range: %s has %llu cells", listed.back(), files[i],
+				                            rows);
 			}
 		}
 	}
 
-	gstate.current_row_in_file += rows_to_read;
-	gstate.current_row += rows_to_read;
-	compat::SetChunkCardinality(output, rows_to_read);
+	return std::move(bind_data);
 }
 
 // Table function implementations for .var table
@@ -485,89 +500,6 @@ unique_ptr<FunctionData> AnndataScanner::VarBind(ClientContext &context, TableFu
 	}
 
 	return std::move(bind_data);
-}
-
-void AnndataScanner::VarScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = (AnndataBindData &)*data.bind_data;
-	auto &gstate = (AnndataGlobalState &)*data.global_state;
-
-	if (!bind_data.is_multi_file) {
-		// Single file mode - original logic
-		if (!gstate.h5_reader) {
-			gstate.h5_reader = CreateH5Reader(context, bind_data.file_path);
-		}
-
-		idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.row_count - gstate.current_row);
-		if (count == 0) {
-			return;
-		}
-
-		for (idx_t col = 0; col < bind_data.column_count; col++) {
-			auto &vec = output.data[col];
-			gstate.h5_reader->ReadVarColumn(bind_data.original_names[col], vec, gstate.current_row, count);
-		}
-
-		gstate.current_row += count;
-		compat::SetChunkCardinality(output, count);
-		return;
-	}
-
-	// Multi-file mode
-	if (!gstate.h5_reader) {
-		gstate.OpenCurrentFile(context, bind_data);
-	}
-
-	// Check if we've exhausted all files
-	if (gstate.current_file_idx >= bind_data.file_paths.size()) {
-		compat::SetChunkCardinality(output, 0);
-		return;
-	}
-
-	// Get rows remaining in current file
-	idx_t file_row_count = bind_data.harmonized_schema.file_row_counts[gstate.current_file_idx];
-	idx_t rows_remaining_in_file = file_row_count - gstate.current_row_in_file;
-
-	// If current file is exhausted, move to next
-	while (rows_remaining_in_file == 0) {
-		if (!gstate.AdvanceToNextFile(context, bind_data)) {
-			compat::SetChunkCardinality(output, 0);
-			return;
-		}
-		file_row_count = bind_data.harmonized_schema.file_row_counts[gstate.current_file_idx];
-		rows_remaining_in_file = file_row_count - gstate.current_row_in_file;
-	}
-
-	idx_t rows_to_read = MinValue<idx_t>(STANDARD_VECTOR_SIZE, rows_remaining_in_file);
-
-	// Read _file_name column (column 0)
-	auto &file_name_vec = output.data[0];
-	for (idx_t i = 0; i < rows_to_read; i++) {
-		compat::FlatVectorGetData<string_t>(file_name_vec)[i] =
-		    StringVector::AddString(file_name_vec, gstate.current_file_name);
-	}
-
-	// Read data columns with mapping
-	for (idx_t col = 0; col < bind_data.harmonized_schema.columns.size(); col++) {
-		idx_t output_col = col + 1; // +1 for _file_name
-		auto &vec = output.data[output_col];
-
-		int file_col_idx = gstate.current_column_mapping[col];
-		if (file_col_idx >= 0) {
-			// Column exists in this file - use per-file original name
-			gstate.h5_reader->ReadVarColumn(gstate.current_original_names[col], vec, gstate.current_row_in_file,
-			                                rows_to_read);
-		} else {
-			// Column doesn't exist - fill with NULL (union mode)
-			auto &validity = compat::FlatVectorValidity(vec);
-			for (idx_t i = 0; i < rows_to_read; i++) {
-				validity.SetInvalid(i);
-			}
-		}
-	}
-
-	gstate.current_row_in_file += rows_to_read;
-	gstate.current_row += rows_to_read;
-	compat::SetChunkCardinality(output, rows_to_read);
 }
 
 // Global state initialization
@@ -1808,28 +1740,6 @@ unique_ptr<FunctionData> AnndataScanner::RawVarBind(ClientContext &context, Tabl
 	return std::move(bind_data);
 }
 
-void AnndataScanner::RawVarScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = data.bind_data->Cast<AnndataBindData>();
-	auto &gstate = data.global_state->Cast<AnndataGlobalState>();
-
-	if (!gstate.h5_reader) {
-		gstate.h5_reader = CreateH5Reader(context, bind_data.file_path);
-	}
-
-	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.row_count - gstate.current_row);
-	if (count == 0) {
-		return;
-	}
-
-	for (idx_t col = 0; col < bind_data.column_count; col++) {
-		auto &vec = output.data[col];
-		gstate.h5_reader->ReadRawVarColumn(bind_data.original_names[col], vec, gstate.current_row, count);
-	}
-
-	gstate.current_row += count;
-	compat::SetChunkCardinality(output, count);
-}
-
 unique_ptr<FunctionData> AnndataScanner::RawVarmBind(ClientContext &context, TableFunctionBindInput &input,
                                                      vector<LogicalType> &return_types,
                                                      compat::BindColumnNames &names) {
@@ -2680,12 +2590,31 @@ static vector<pair<string, string>> CollectInfoRows(H5ReaderMultithreaded &reade
 	info_rows.emplace_back("var_name_column", bind_data.var_name_column);
 	info_rows.emplace_back("var_id_column", bind_data.var_id_column);
 
+	// The obs/var columns that hold the cell and gene ids. AnnData names them in the frame's _index attribute;
+	// it is "_index" unless the DataFrame's index had a name when the file was written.
+	if (has_obs) {
+		auto obs_index = reader.GetDataFrameIndexColumn("/obs");
+		if (!obs_index.empty()) {
+			info_rows.emplace_back("obs_index_column", obs_index);
+		}
+	}
+	if (has_var) {
+		auto var_index = reader.GetDataFrameIndexColumn("/var");
+		if (!var_index.empty()) {
+			info_rows.emplace_back("var_index_column", var_index);
+		}
+	}
+
 	// Raw section info
 	if (reader.HasRawData()) {
 		info_rows.emplace_back("raw", "true");
 		try {
 			info_rows.emplace_back("raw_n_vars", to_string(reader.GetRawVarCount()));
 		} catch (...) {
+		}
+		auto raw_var_index = reader.GetDataFrameIndexColumn("/raw/var");
+		if (!raw_var_index.empty()) {
+			info_rows.emplace_back("raw_var_index_column", raw_var_index);
 		}
 		try {
 			auto raw_x_info = reader.GetRawXMatrixInfo();
@@ -2928,26 +2857,42 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 	// anndata_scan_obs: schema_mode named parameter for multi-file support
 	{
 		DocumentedTableFunction docs({"anndata", "metadata"});
-		TableFunction obs_func("anndata_scan_obs", {LogicalType::VARCHAR}, AnndataScanner::ObsScan,
-		                       AnndataScanner::ObsBind, AnndataInitGlobal, AnndataInitLocal);
+		TableFunction obs_func("anndata_scan_obs", {LogicalType::VARCHAR}, nullptr, AnndataScanner::ObsBind);
 		obs_func.name = "anndata_scan_obs";
+		SetFrameScanCallbacks(obs_func, FrameScanKind::OBS);
 		AddSchemaModeParameter(obs_func);
 		docs.Add(obs_func, {"path"},
 		         "Scan the obs (per-cell metadata) DataFrame of one or more .h5ad files, one row per cell: obs_idx "
 		         "(0-based position) followed by the obs columns, including the _index cell-id column. path is a "
 		         "file, an s3:// or http(s):// URL, or a glob such as 'samples/*.h5ad', which adds a _file_name "
 		         "column; schema_mode ('intersection' by default, or 'union') sets how columns that differ between "
-		         "globbed files are combined.",
+		         "globbed files are combined. Only the columns a query uses are read. WHERE filters on a categorical "
+		         "or boolean column (=, IN, IS NULL, LIKE, ...) are evaluated once on its categories, and only the "
+		         "matching rows of the other columns are read.",
 		         "SELECT * FROM anndata_scan_obs('data.h5ad');");
+
+		// obs_idx: only the listed cells (a separate overload, so that an omitted and a NULL obs_idx differ)
+		TableFunction obs_rows_func("anndata_scan_obs", {LogicalType::VARCHAR}, nullptr, AnndataScanner::ObsBind);
+		obs_rows_func.name = "anndata_scan_obs";
+		SetFrameScanCallbacks(obs_rows_func, FrameScanKind::OBS);
+		AddSchemaModeParameter(obs_rows_func);
+		// A list of cells, or a MAP from file to its cells (ObsIdxSelection)
+		obs_rows_func.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::ANY);
+		docs.Add(obs_rows_func, {"path"},
+		         "Scan the obs DataFrame like anndata_scan_obs(path), reading only the cells listed in obs_idx "
+		         "(0-based rows of each file; order and duplicates do not matter), or with a MAP from file (path or "
+		         "_file_name) to cells, each file's own cells, as anndata_scan_x_long does. A NULL list reads no "
+		         "cells.",
+		         "SELECT * FROM anndata_scan_obs('data.h5ad', obs_idx := [0, 5, 7]);");
 		docs.Register(loader);
 	}
 
 	// anndata_scan_var: schema_mode named parameter for multi-file support
 	{
 		DocumentedTableFunction docs({"anndata", "metadata"});
-		TableFunction var_func("anndata_scan_var", {LogicalType::VARCHAR}, AnndataScanner::VarScan,
-		                       AnndataScanner::VarBind, AnndataInitGlobal, AnndataInitLocal);
+		TableFunction var_func("anndata_scan_var", {LogicalType::VARCHAR}, nullptr, AnndataScanner::VarBind);
 		var_func.name = "anndata_scan_var";
+		SetFrameScanCallbacks(var_func, FrameScanKind::VAR);
 		AddSchemaModeParameter(var_func);
 		docs.Add(var_func, {"path"},
 		         "Scan the var (per-gene metadata) DataFrame of one or more .h5ad files, one row per gene: var_idx "
@@ -3004,10 +2949,11 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		auto x_long_rows_func = GetAnndataScanXLongFunction(true);
 		docs.Add(x_long_rows_func, {"path"},
 		         "Scan an expression matrix in long form like anndata_scan_x_long(path), reading only the cells "
-		         "listed in obs_idx (0-based rows of each file; order and duplicates do not matter). A NULL list "
-		         "reads no cells, like an empty one. To select cells by their metadata, collect them first: SET "
-		         "VARIABLE cells = (SELECT list(obs_idx) FROM anndata_scan_obs(path) WHERE ...), then pass "
-		         "obs_idx := getvariable('cells').",
+		         "listed in obs_idx (0-based rows of each file; order and duplicates do not matter), or with a MAP "
+		         "from file (path or _file_name) to cells, each file's own cells; files without a key are not "
+		         "read. A NULL list reads no cells, like an empty one. To select cells by their metadata, collect "
+		         "them first: SET VARIABLE cells = (SELECT list(obs_idx) FROM anndata_scan_obs(path) WHERE ...), "
+		         "then pass obs_idx := getvariable('cells').",
 		         "SELECT obs_idx, var_idx, value FROM anndata_scan_x_long('data.h5ad', obs_idx := [0, 5, 7]);");
 		docs.Register(loader);
 	}
@@ -3151,6 +3097,20 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		docs.Register(loader);
 	}
 
+	// anndata_remote_stats: counters of the open remote files (anndata_logging.cpp)
+	{
+		DocumentedTableFunction docs({"anndata", "introspection"});
+		auto stats_func = GetAnndataRemoteStatsFunction();
+		docs.Add(stats_func, {},
+		         "List the remote .h5ad files open now (the last 8 used stay open) with their read counters since "
+		         "they were opened: reads HDF5 made and how many the block cache served alone, range requests, bytes "
+		         "fetched, retries, failed reads, the measured latency and per-connection throughput, and the "
+		         "read-ahead window cap. Use it to see why a remote scan is slow; CALL enable_logging('HTTP') logs "
+		         "each request.",
+		         "SELECT url, requests, bytes_fetched, cache_hit_reads, reads FROM anndata_remote_stats();");
+		docs.Register(loader);
+	}
+
 	// anndata_info (table function)
 	{
 		DocumentedTableFunction docs({"anndata", "introspection"});
@@ -3159,9 +3119,10 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		info_func.name = "anndata_info";
 		docs.Add(info_func, {"path"},
 		         "Summarize an .h5ad file as property/value rows: n_obs, n_vars, the shape and sparsity of X, the "
-		         "groups present, and the names of its layers and of its obsm, varm, obsp and varp matrices. Run it "
-		         "first to see what a file holds before scanning it. path works as in anndata_scan_obs; with a glob "
-		         "every file contributes its own rows, tagged with _file_name.",
+		         "groups present, the names of its layers and of its obsm, varm, obsp and varp matrices, and "
+		         "obs_index_column / var_index_column, the obs and var columns that hold the cell and gene ids. Run "
+		         "it first to see what a file holds before scanning it. path works as in anndata_scan_obs; with a "
+		         "glob every file contributes its own rows, tagged with _file_name.",
 		         "SELECT * FROM anndata_info('data.h5ad');");
 
 		// Also register with optional var_name_column and var_id_column parameters
@@ -3206,9 +3167,9 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 	// anndata_scan_raw_var: single file only
 	{
 		DocumentedTableFunction docs({"anndata", "metadata"});
-		TableFunction raw_var_func("anndata_scan_raw_var", {LogicalType::VARCHAR}, AnndataScanner::RawVarScan,
-		                           AnndataScanner::RawVarBind, AnndataInitGlobal, AnndataInitLocal);
+		TableFunction raw_var_func("anndata_scan_raw_var", {LogicalType::VARCHAR}, nullptr, AnndataScanner::RawVarBind);
 		raw_var_func.name = "anndata_scan_raw_var";
+		SetFrameScanCallbacks(raw_var_func, FrameScanKind::RAW_VAR);
 		docs.Add(raw_var_func, {"path"},
 		         "Scan the var DataFrame of the raw slot (raw/var), one row per raw gene: var_idx (0-based position) "
 		         "followed by the raw/var columns. Reads a single file, not a glob, and fails if the file has no raw "

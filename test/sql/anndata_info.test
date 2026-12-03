@@ -74,7 +74,7 @@ FROM (
 ) t
 WHERE t.property IS NOT NULL AND t.value IS NOT NULL;
 ----
-11
+13
 
 # Test casting numeric properties
 query I
@@ -150,9 +150,34 @@ obs, var, X, obsp, varp
 query I
 SELECT COUNT(*) FROM anndata_info('test/data/test_small.h5ad');
 ----
-11
+13
 
 query I
 SELECT COUNT(*) FROM anndata_info('test/data/test_obsp_varp.h5ad');
 ----
-11
+13
+
+# The obs/var columns holding the cell and gene ids, from the dataframes' _index attribute
+query II
+SELECT property, value FROM anndata_info('test/data/test_small.h5ad')
+WHERE property LIKE '%index_column' ORDER BY property;
+----
+obs_index_column	_index
+var_index_column	_index
+
+# A var DataFrame whose index was named when it was written
+query I
+SELECT value FROM anndata_info('test/data/test_duplicate_var_names.h5ad') WHERE property = 'var_index_column';
+----
+feature_name
+
+query II
+SELECT property, value FROM anndata_info('test/data/test_raw.h5ad') WHERE property = 'raw_var_index_column';
+----
+raw_var_index_column	_index
+
+# Old compound-dataset frames have no _index attribute: no row
+query I
+SELECT COUNT(*) FROM anndata_info('test/data/test_compound_dataset.h5ad') WHERE property LIKE '%index_column';
+----
+0

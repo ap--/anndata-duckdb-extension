@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hdf5.h>
+#include "h5_errors.hpp"
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -145,6 +146,7 @@ public:
 	H5GroupHandle(hid_t loc_id, const std::string &name) {
 		id = H5Gopen2(loc_id, name.c_str(), H5P_DEFAULT);
 		if (id < 0) {
+			ThrowIfRemoteReadFailed();
 			throw std::runtime_error("Failed to open HDF5 group: " + name);
 		}
 	}
@@ -203,6 +205,7 @@ public:
 	H5DatasetHandle(hid_t loc_id, const std::string &name) {
 		id = H5Dopen2(loc_id, name.c_str(), H5P_DEFAULT);
 		if (id < 0) {
+			ThrowIfRemoteReadFailed();
 			throw std::runtime_error("Failed to open HDF5 dataset: " + name);
 		}
 	}
@@ -480,6 +483,7 @@ public:
 	H5AttributeHandle(hid_t obj_id, const std::string &name) {
 		id = H5Aopen(obj_id, name.c_str(), H5P_DEFAULT);
 		if (id < 0) {
+			ThrowIfRemoteReadFailed();
 			throw std::runtime_error("Failed to open HDF5 attribute: " + name);
 		}
 	}
@@ -526,12 +530,13 @@ public:
 	}
 };
 
-// Helper macro for checking HDF5 return values
+// Helper macro for checking HDF5 return values; a failure caused by a remote read throws that (h5_errors.hpp)
 #define H5_CHECK(call)                                                                                                 \
 	do {                                                                                                               \
+		ClearRemoteReadError();                                                                                        \
 		herr_t _h5_status = (call);                                                                                    \
 		if (_h5_status < 0) {                                                                                          \
-			throw std::runtime_error("HDF5 error in " #call);                                                          \
+			ThrowHDF5Error(#call);                                                                                     \
 		}                                                                                                              \
 	} while (0)
 
@@ -545,18 +550,25 @@ inline herr_t H5Oget_info_by_name_compat(hid_t loc_id, const char *name, H5O_inf
 #endif
 }
 
-// Helper function to check if a link exists
+// Helper function to check if a link exists. A lookup that failed because a remote read failed throws that, rather
+// than reporting the object as missing.
 inline bool H5LinkExists(hid_t loc_id, const std::string &name) {
+	ClearRemoteReadError();
 	htri_t exists = H5Lexists(loc_id, name.c_str(), H5P_DEFAULT);
+	if (exists < 0) {
+		ThrowIfRemoteReadFailed();
+	}
 	return exists > 0;
 }
 
-// Helper function to check object type
+// Helper function to check object type (throws a failed remote read, like H5LinkExists)
 inline H5O_type_t H5GetObjectType(hid_t loc_id, const std::string &name) {
 	H5O_info_t info;
 	memset(&info, 0, sizeof(info));
+	ClearRemoteReadError();
 	herr_t status = H5Oget_info_by_name_compat(loc_id, name.c_str(), &info, H5P_DEFAULT);
 	if (status < 0) {
+		ThrowIfRemoteReadFailed();
 		return H5O_TYPE_UNKNOWN;
 	}
 	return info.type;

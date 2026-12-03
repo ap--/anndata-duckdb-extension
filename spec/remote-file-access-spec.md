@@ -169,22 +169,9 @@ To minimize HTTP round-trips:
 
 ### Configuration
 
-```sql
--- Enable/disable HTTP VFD (default: enabled)
-SET anndata_http_vfd_enabled = true;
-
--- Pre-cache size on file open (default: 16MB)
-SET anndata_http_prefetch_size = '16MB';
-
--- Read-ahead chunk size (default: 1MB)
-SET anndata_http_chunk_size = '1MB';
-
--- Block cache size (default: 64MB)
-SET anndata_http_cache_size = '64MB';
-
--- Request timeout (default: 30s)
-SET anndata_http_timeout = 30;
-```
+The implemented settings (sizes in bytes) are listed under [Read-Ahead](#read-ahead):
+`anndata_http_block_size`, `anndata_http_cache_size`, `anndata_http_prefetch_on_open`,
+`anndata_http_concurrency`, `anndata_http_readahead_streams` and `anndata_http_max_readahead`.
 
 ## Architecture
 
@@ -498,6 +485,103 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 -- Error: Remote file not found (HTTP 404)
 ```
 
+### Prefetching HDF5 metadata
+
+Binding `anndata_scan_obs` looks up and opens every column of the frame. HDF5 walks the structures one read at a
+time: the group's symbol table B-tree and nodes, the local heap with the names, each member's object header and
+its continuation, and the global heap collection holding each string attribute (`encoding-type`). In a remote
+file these are spread through the obs region, and since HDF5 lists members in name order, not file order,
+read-ahead does not catch them: binding a 137-column CELLxGENE obs took 43 s.
+
+`h5_format.cpp` parses those structures itself (object headers v1/v2, v1 group B-trees, symbol table nodes,
+local heaps, link and attribute messages) and fetches them level by level, each level's addresses all at once:
+
+1. the group's object header;
+2. its B-tree root(s), local heap header and the heap collections of its own string attributes;
+3. the symbol table nodes and the local heap's data;
+4. every member's object header (4 KiB each);
+5. their continuation blocks;
+6. the global heap collections of their string attributes.
+
+Fetched ranges go to a separate extent cache in the HTTP driver (`PrefetchExtents`), not the block cache: a 1 MiB
+block per 4 KiB header would fetch mostly unrelated bytes and evict data blocks. Ranges within 64 KiB share a
+request, and 16 × `anndata_http_concurrency` small requests are in flight (4 × before the chunk reader, whose
+B-tree levels hold hundreds of nodes). Everything here only prefetches: a
+structure the parser does not know (dense fractal-heap groups, say) is skipped, and HDF5 still reads and checks
+everything itself, now mostly from memory.
+
+Extents may overlap: ranges merged across a gap in one prefetch can span smaller extents of an earlier one, so a
+lookup considers every extent that starts within the largest extent's size before the offset, not just the last
+one starting before it. Eviction is least recently used, a hit or a prefetch that finds an extent counting as a
+use: with first-in-first-out eviction, a 130-column frame's later prefetches evicted member headers before HDF5
+read them, which then cost a round trip each.
+
+A synthetic CELLxGENE-like file (400k cells, 130 categorical obs columns written in shuffled order after X,
+191 MB), from a server with 90 ms latency and 30 MB/s per connection:
+
+| | main | now |
+|---|---|---|
+| `DESCRIBE` obs | 5.7 s | 1.7 s |
+| 2 obs columns (cell type, `is_primary_data`) | 9.1 s | 2.1 s |
+
+With the 16 MiB prefetch at open turned off (it misses an obs region at the end of the file), the bind's
+requests take 1.5 s: six levels of about 100 ms each, plus HEAD and superblock.
+
+### Reads past HDF5
+
+The chunk reader (`h5_chunk_reader.cpp`, see `long-form-x-spec.md`) reads a remote file's chunks without HDF5's
+lock: `GetRemoteClient` hands it the file's `HttpClient` (under the lock, once), and `FetchRemoteRanges` fetches
+on a curl multi handle from a pool without the client's lock, so that the fetches of a scan's threads overlap.
+The bytes bypass the caches; ranges that did not arrive are read through `ReadRemoteRange`, which retries. The
+requests are logged like the others.
+
+### Logging and statistics
+
+- **Requests are logged** as DuckDB `HTTP` log entries, shaped like httpfs's (method, URL without query
+  string or user info, `Range` header, start time, duration, status or curl error), so
+  `CALL enable_logging('HTTP')` shows them next to DuckDB's own. The driver has no connection, so a reader
+  sets its `ClientContext` as the destination (thread-local) while it holds HDF5's lock (`H5ReaderMultithreaded::Lock`);
+  HDF5 calls the driver on that thread.
+- **`anndata_remote_stats()`** lists the open remote files (`H5FileCache::OpenFiles`, through the driver's
+  `get_handle` callback) with counters since open: HDF5's reads and those the cache served alone, requests,
+  bytes fetched, retries, failed reads, measured latency and throughput, and the read-ahead cap.
+
+### DuckDB's file system (`anndata_remote_io = 'duckdb'`)
+
+The wasm driver over `duckdb::FileSystem` ([wasm-support-spec.md](wasm-support-spec.md)) is also available
+natively, as an option. It opens with the connection's file system, so httpfs's secrets, settings, logging and
+external file cache apply, and `gs://` works. Its handles read through a `FileHandle` of that connection:
+`H5FileCache` keys them by connection and keeps none in its LRU, so they close with the last reader of the
+connection's queries.
+
+It is not the default: httpfs reads one range at a time per handle. A full `anndata_scan_x_long` of the 242 MB
+file at 90 ms took 32 s, against 6.1 s through the curl driver; the obs scan 2.7 s against 0.5 s.
+
+### Retries and read errors
+
+Every range request (and the HEAD at open) is retried when a later attempt can succeed: curl transport errors
+(connection, DNS, TLS handshake, dropped or stalled transfers, short reads) and 408, 429 and 5xx answers, such
+as S3's `503 SlowDown`.
+
+- **Policy: httpfs's settings,** read when httpfs is loaded, with its defaults otherwise: `http_retries` (3
+  retries), `http_retry_wait_ms` (100 ms before the first retry), `http_retry_backoff` (each further wait 4×
+  longer) and `http_retry_throttled_wait_ms` (smallest first wait after a 429 or 503).
+- **Timeouts:** `http_timeout` (30 s) limits connecting and how long a transfer may stall (below 1 KiB/s). It
+  used to limit a request's total time, which also ended large reads that were merely slow.
+- **Fail fast after a failure:** once a request has used up its retries, the reads queued behind it on the
+  same file (other threads of the scan, waiting for HDF5's lock) try once each for as long as the retries took.
+  Before, a 12-thread scan repeated the whole retry sequence twelve times, one thread after another, before
+  failing.
+- **Read errors name their cause.** HDF5 only learns that a read callback failed, and before, the query failed
+  with `HDF5 error in H5Dread(...)`, or most reads didn't check for a failure at all. The driver now records
+  the failed request per thread (HDF5 calls the driver on the calling thread). Every `H5Dread`, `H5_CHECK`
+  call, link and object lookup and dataset open turns a failure into:
+  - `HTTPException` for an HTTP error answer: status, reason, URL, byte range, attempts and S3's error code;
+    `status_code` and `response_body` are in its extra info. For example:
+    `HTTP 503 (Service unavailable) reading bytes 18874368-19922943 of https://… (4 attempts): SlowDown`.
+  - `IOException` for a transport failure, with curl's error text.
+  Before, a lookup that failed this way reported the object as missing.
+
 ## Security Considerations
 
 1. **Credentials**: Never log or expose S3 credentials
@@ -516,17 +600,39 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 
 ## Read-Ahead
 
-The VFD caches 1 MB blocks (64 MB per open file).
+The VFD caches blocks of `anndata_http_block_size` (1 MiB), `anndata_http_cache_size` (64 MiB) per open file.
 
-- **Sequential read-ahead.** A miss that starts exactly where one of the last four miss streams ended doubles
-  that stream's window, up to 8 blocks. The window is fetched with up to 8 concurrent requests (curl multi,
-  connections reused).
+- **Sequential read-ahead.** A miss that starts exactly where one of the last `anndata_http_readahead_streams`
+  (4) miss streams ended doubles that stream's window. The window is fetched with up to
+  `anndata_http_concurrency` (8) concurrent requests (curl multi, connections reused).
+- **Requests are coalesced.** Consecutive missing blocks share a request, sized so that the window is spread
+  over all connections: a 32-block window is 8 requests of 4 blocks, not 32 requests of one. Each request
+  still pays a round trip, and S3 bills per request.
+- **The window cap adapts to the link** unless `anndata_http_max_readahead` sets it. Each completed request
+  updates moving averages of the time to the first byte (latency) and of the receive rate per connection.
+  The cap is twice the bandwidth-delay product of all connections (`2 × latency × rate × concurrency`), at
+  least 8 MiB and at most half the cache. Fetching a window then spends at most a third of its time on the
+  round trip. It was a fixed 8 blocks.
 - **Why.** HDF5 reads chunked datasets, and their chunk-index B-tree, as many small reads at increasing
   offsets; one block per round trip had capped throughput at `block size / latency`.
 - **Scattered misses** stay single blocks.
-- **At open,** the 16 MB prefetch is fetched concurrently too.
+- **At open,** the `anndata_http_prefetch_on_open` (16 MiB) prefetch is fetched concurrently too.
+- **Settings apply when a file is opened.** `H5FileCache` keys remote files by URL and settings (and
+  credentials), so a changed setting opens the file again instead of reusing a handle opened with the old one.
 
-Measurements are in [long-form-x-spec.md](long-form-x-spec.md#remote-reads).
+Measured with a 242 MB synthetic CELLxGENE-like file (100k cells, 98M raw/X entries, gzip-4, 8K/4K-element
+chunks) from a local server with 90 ms latency and 30 MB/s per connection; full `anndata_scan_x_long` scan:
+
+| | Time | Requests |
+|---|---|---|
+| Before (8-block cap, one request per block) | 7.3 s | 234 |
+| Adaptive cap, coalesced requests (defaults) | 6.1 s | 124 |
+| `anndata_http_cache_size` = 256 MiB | 4.8 s | 89 |
+| 256 MiB cache, `anndata_http_max_readahead` = 64 MiB, `anndata_http_concurrency` = 16 | 4.4 s | 129 |
+
+The local scan takes 1.8 s. The rest is HDF5 decompressing a window only after it arrived, under its lock;
+reading chunks outside HDF5 is the next step. Earlier measurements are in
+[long-form-x-spec.md](long-form-x-spec.md#remote-reads).
 
 ## Future Enhancements
 

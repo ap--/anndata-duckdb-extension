@@ -1,0 +1,88 @@
+# name: test/sql/obs_projection.test
+# description: anndata_scan_obs, anndata_scan_var and anndata_scan_raw_var read only the columns a query uses
+# group: [sql]
+
+require anndata
+
+# A projection returns what the full scan returns for those columns, in any order and with repeats
+
+query I
+SELECT count(*) FROM (
+    SELECT obs_idx, cell_type, n_genes FROM anndata_scan_obs('test/data/test_small.h5ad')
+    EXCEPT
+    SELECT obs_idx, cell_type, n_genes FROM (SELECT * FROM anndata_scan_obs('test/data/test_small.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT n_genes, cell_type, n_genes AS again FROM anndata_scan_obs('test/data/test_small.h5ad')
+    EXCEPT
+    SELECT n_genes, cell_type, n_genes FROM (SELECT * FROM anndata_scan_obs('test/data/test_small.h5ad'))
+);
+----
+0
+
+query II
+SELECT count(*), count(DISTINCT cell_type) FROM anndata_scan_obs('test/data/test_small.h5ad');
+----
+100	4
+
+query I
+SELECT count(*) FROM anndata_scan_obs('test/data/test_small.h5ad');
+----
+100
+
+# Columns after a skipped categorical, nullable or malformed one
+query II
+SELECT zz_last, a_ok FROM anndata_scan_obs('test/data/test_malformed_group.h5ad') ORDER BY a_ok LIMIT 2;
+----
+c0	0
+c1	1
+
+# var and raw/var
+query I
+SELECT count(*) FROM (
+    SELECT var_idx, gene_name, dispersions_norm FROM anndata_scan_var('test/data/test_small.h5ad')
+    EXCEPT
+    SELECT var_idx, gene_name, dispersions_norm FROM (SELECT * FROM anndata_scan_var('test/data/test_small.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT is_expressed, var_idx FROM anndata_scan_raw_var('test/data/test_raw.h5ad')
+    EXCEPT
+    SELECT is_expressed, var_idx FROM (SELECT * FROM anndata_scan_raw_var('test/data/test_raw.h5ad'))
+);
+----
+0
+
+# Globs: _file_name alone, and a column only some files have (union mode fills NULL)
+query II
+SELECT _file_name, count(*) FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad') GROUP BY ALL ORDER BY ALL;
+----
+wildcard_sample1.h5ad	20
+wildcard_sample2.h5ad	20
+wildcard_sample3.h5ad	20
+
+query I
+SELECT count(*) FROM (
+    SELECT metric_gamma, _file_name, obs_idx FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', schema_mode := 'union')
+    EXCEPT
+    SELECT metric_gamma, _file_name, obs_idx
+    FROM (SELECT * FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', schema_mode := 'union'))
+);
+----
+0
+
+# ATTACH views select through the scan, so they are projected too
+statement ok
+ATTACH 'test/data/test_small.h5ad' AS small (TYPE ANNDATA);
+
+query I
+SELECT count(DISTINCT cell_type) FROM small.obs;
+----
+4

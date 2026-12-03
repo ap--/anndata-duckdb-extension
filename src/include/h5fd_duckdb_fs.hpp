@@ -21,22 +21,21 @@
 // local source is amplification, not latency hiding -
 // spec/wasm-support-spec.md, "Cache policy must be per-backend").
 //
-// Wasm-only by scope, not by design: the same driver is the endpoint for
-// native too (spec Phase 3), but swapping the native path waits on the
-// performance gates. The DatabaseInstance is stashed at extension load (one
-// instance per wasm worker; the instance owns the extension, so it cannot
-// dangle while extension code runs).
+// On wasm it is the only driver; the DatabaseInstance is stashed at extension
+// load (one instance per wasm worker; the instance owns the extension, so it
+// cannot dangle while extension code runs). Natively it is opt-in
+// (anndata_remote_io = 'duckdb') and opens with the caller's ClientContext.
 //===----------------------------------------------------------------------===//
-
-#ifdef __EMSCRIPTEN__
 
 #include "hdf5.h"
 #include <string>
 
 namespace duckdb {
 
+class ClientContext;
 class DatabaseInstance;
 
+#ifdef __EMSCRIPTEN__
 //! Called once at extension load.
 void SetWasmDatabaseInstance(DatabaseInstance *db);
 
@@ -47,7 +46,12 @@ void SetWasmDatabaseInstance(DatabaseInstance *db);
 //! (The throw happens here, outside HDF5's C callbacks - the VFD callbacks
 //! themselves are strictly no-throw and report through an error slot.)
 hid_t AnndataOpenViaDuckdbFS(const std::string &path);
+#endif
+
+//! Open `path` through the file system of `context` (with its secrets and settings, e.g. httpfs for s3:// and
+//! https://). Natively this is anndata_remote_io = 'duckdb'. The handle reads through a duckdb::FileHandle opened
+//! by that connection, so it must not outlive it (H5FileCache keys such handles by connection and does not keep
+//! them open).
+hid_t AnndataOpenViaDuckdbFS(const std::string &path, ClientContext &context);
 
 } // namespace duckdb
-
-#endif // __EMSCRIPTEN__

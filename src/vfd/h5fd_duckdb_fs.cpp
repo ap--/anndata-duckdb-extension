@@ -1,11 +1,13 @@
 // HDF5 VFD backed by duckdb::FileSystem - see h5fd_duckdb_fs.hpp for design.
-// Compiled to (almost) nothing outside Emscripten builds.
 
-#ifdef __EMSCRIPTEN__
+// Not in builds without HDF5 (clang-tidy)
+#ifndef DUCKDB_NO_HDF5
 
 #include "h5fd_duckdb_fs.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
 #include <cstring>
@@ -20,20 +22,37 @@ namespace duckdb {
 // Extension-load state and the no-throw error slot
 //===--------------------------------------------------------------------===//
 
+#ifdef __EMSCRIPTEN__
 static DatabaseInstance *wasm_db_instance = nullptr;
 
 void SetWasmDatabaseInstance(DatabaseInstance *db) {
 	wasm_db_instance = db;
 }
+#endif
 
 // HDF5's VFD callbacks are C entry points: a C++ exception must never unwind
 // through them. Every callback catches everything and stashes the message
 // here; AnndataOpenViaDuckdbFS turns it back into a C++ exception on the far
-// side of the H5Fopen call. wasm is single-threaded, so a plain static is safe.
-static std::string last_vfd_error;
+// side of the H5Fopen call. HDF5 calls the driver on its caller's thread.
+static std::string &LastVfdError() {
+	static thread_local std::string error;
+	return error;
+}
+
+// The file system (and, natively, the connection's opener for secrets and settings) to open with; passed as the
+// driver's FAPL info, so it is only used during H5Fopen
+struct H5FDDuckdbFapl {
+	FileSystem *fs;
+	FileOpener *opener;
+};
+
+// The message of an exception, without the JSON wrapping of DuckDB's own
+static std::string ExceptionMessage(const std::exception &ex) {
+	return ErrorData(ex).RawMessage();
+}
 
 static void StashError(const std::string &msg) {
-	last_vfd_error = msg;
+	LastVfdError() = msg;
 }
 
 //===--------------------------------------------------------------------===//
@@ -129,20 +148,22 @@ static void ReadExact(FileHandle &handle, idx_t offset, idx_t size, uint8_t *dst
 	}
 }
 
-static H5FD_t *H5FD_duckdb_open(const char *name, unsigned flags, hid_t /*fapl_id*/, haddr_t maxaddr) {
+static H5FD_t *H5FD_duckdb_open(const char *name, unsigned flags, hid_t fapl_id, haddr_t maxaddr) {
 	try {
 		if (flags & H5F_ACC_RDWR) {
 			StashError("read-only driver: cannot open for writing: " + std::string(name));
 			return nullptr;
 		}
-		if (!wasm_db_instance) {
-			StashError("AnnData wasm file access is not initialized (extension not loaded?)");
+		auto *fapl = static_cast<const H5FDDuckdbFapl *>(H5Pget_driver_info(fapl_id));
+		if (!fapl || !fapl->fs) {
+			StashError("AnnData file access through DuckDB's file system is not initialized (extension not loaded?)");
 			return nullptr;
 		}
-		auto &fs = wasm_db_instance->GetFileSystem();
-		auto handle = fs.OpenFile(name, FileFlags::FILE_FLAGS_READ);
+		auto &fs = *fapl->fs;
+		auto handle = fs.OpenFile(name, FileFlags::FILE_FLAGS_READ, fapl->opener);
 		auto file_size = handle->GetFileSize();
 		if (file_size == 0) {
+#ifdef __EMSCRIPTEN__
 			// duckdb-wasm's WebFileSystem auto-creates an empty entry when an
 			// unknown path is opened, so "empty" almost always means "never
 			// registered". For remote URLs it can also mean the server did not
@@ -163,6 +184,9 @@ static H5FD_t *H5FD_duckdb_open(const char *name, unsigned flags, hid_t /*fapl_i
 				           "db.registerFileBuffer('" +
 				           base + "', new Uint8Array(bytes)).");
 			}
+#else
+			StashError("File is empty, or the server did not report its size (Content-Length): " + std::string(name));
+#endif
 			return nullptr;
 		}
 		if (static_cast<haddr_t>(file_size) > maxaddr) {
@@ -186,13 +210,17 @@ static H5FD_t *H5FD_duckdb_open(const char *name, unsigned flags, hid_t /*fapl_i
 		return reinterpret_cast<H5FD_t *>(file);
 	} catch (std::exception &ex) {
 		std::string p(name);
+#ifndef __EMSCRIPTEN__
+		StashError("Failed to open " + p + " through DuckDB's file system: " + ExceptionMessage(ex));
+		return nullptr;
+#else
 		if (FileSystem::IsRemoteFile(p)) {
 			// A thrown remote open is a network/CORS/HEAD failure, not a
 			// missing registration - do not tell the user to register a file.
 			StashError("Failed to open remote file: " + p +
 			           ". The server must support Range requests, report Content-Length, and "
 			           "(in a browser) allow CORS. (" +
-			           ex.what() + ")");
+			           ExceptionMessage(ex) + ")");
 			return nullptr;
 		}
 		auto slash = p.find_last_of('/');
@@ -200,8 +228,9 @@ static H5FD_t *H5FD_duckdb_open(const char *name, unsigned flags, hid_t /*fapl_i
 		StashError("File not found: " + p +
 		           ". In DuckDB-WASM a file must be registered before use, e.g. "
 		           "db.registerFileHandle('" +
-		           base + "', file, DuckDBDataProtocol.BROWSER_FILEREADER, false). (" + ex.what() + ")");
+		           base + "', file, DuckDBDataProtocol.BROWSER_FILEREADER, false). (" + ExceptionMessage(ex) + ")");
 		return nullptr;
+#endif
 	} catch (...) {
 		StashError("unknown error opening: " + std::string(name));
 		return nullptr;
@@ -257,7 +286,7 @@ static herr_t H5FD_duckdb_read(H5FD_t *_file, H5FD_mem_t type, hid_t /*dxpl*/, h
 		}
 		return 0;
 	} catch (std::exception &ex) {
-		StashError("read failed for " + file->path + ": " + ex.what());
+		StashError("read failed for " + file->path + ": " + ExceptionMessage(ex));
 		return -1;
 	} catch (...) {
 		StashError("read failed for " + file->path);
@@ -292,7 +321,7 @@ static const H5FD_class_t H5FD_duckdb_g = {
     nullptr,                 // sb_size
     nullptr,                 // sb_encode
     nullptr,                 // sb_decode
-    0,                       // fapl_size (open() needs only the name)
+    sizeof(H5FDDuckdbFapl),  // fapl_size
     nullptr,                 // fapl_get
     nullptr,                 // fapl_copy
     nullptr,                 // fapl_free
@@ -329,7 +358,7 @@ static const H5FD_class_t H5FD_duckdb_g = {
 // Public entry point
 //===--------------------------------------------------------------------===//
 
-hid_t AnndataOpenViaDuckdbFS(const std::string &path) {
+static hid_t OpenViaDuckdbFS(const std::string &path, const H5FDDuckdbFapl &fapl_info) {
 	static hid_t driver_id = H5I_INVALID_HID;
 	if (driver_id == H5I_INVALID_HID) {
 		driver_id = H5FDregister(&H5FD_duckdb_g);
@@ -343,17 +372,17 @@ hid_t AnndataOpenViaDuckdbFS(const std::string &path) {
 		throw std::runtime_error("H5Pcreate failed");
 	}
 	H5Pset_fclose_degree(fapl, H5F_CLOSE_SEMI);
-	if (H5Pset_driver(fapl, driver_id, nullptr) < 0) {
+	if (H5Pset_driver(fapl, driver_id, &fapl_info) < 0) {
 		H5Pclose(fapl);
 		throw std::runtime_error("H5Pset_driver failed");
 	}
 
-	last_vfd_error.clear();
+	LastVfdError().clear();
 	hid_t file = H5Fopen(path.c_str(), H5F_ACC_RDONLY, fapl);
 	H5Pclose(fapl);
 	if (file < 0) {
-		if (!last_vfd_error.empty()) {
-			throw std::runtime_error(last_vfd_error);
+		if (!LastVfdError().empty()) {
+			throw std::runtime_error(LastVfdError());
 		}
 		// The driver opened the bytes fine but HDF5 could not parse them.
 		throw std::runtime_error("File is not a valid HDF5 file: " + path);
@@ -361,14 +390,30 @@ hid_t AnndataOpenViaDuckdbFS(const std::string &path) {
 	return file;
 }
 
+#ifdef __EMSCRIPTEN__
+hid_t AnndataOpenViaDuckdbFS(const std::string &path) {
+	if (!wasm_db_instance) {
+		throw std::runtime_error("AnnData wasm file access is not initialized (extension not loaded?)");
+	}
+	H5FDDuckdbFapl fapl {&wasm_db_instance->GetFileSystem(), nullptr};
+	return OpenViaDuckdbFS(path, fapl);
+}
+#endif
+
+hid_t AnndataOpenViaDuckdbFS(const std::string &path, ClientContext &context) {
+	// The connection's file system passes its opener (secrets, settings) on by itself
+	H5FDDuckdbFapl fapl {&FileSystem::GetFileSystem(context), nullptr};
+	return OpenViaDuckdbFS(path, fapl);
+}
+
 } // namespace duckdb
 
 #else
 
-// Avoid an empty translation unit on non-wasm builds.
+// Avoid an empty translation unit in builds without HDF5.
 namespace duckdb {
 void AnndataDuckdbFsVfdUnused() {
 }
 } // namespace duckdb
 
-#endif // __EMSCRIPTEN__
+#endif // DUCKDB_NO_HDF5

@@ -3,6 +3,12 @@
 #include "duckdb.hpp"
 #include "h5_handles.hpp"
 #include "h5_file_cache.hpp"
+#include "anndata_logging.hpp"
+#include "h5_format.hpp"
+#include "h5_chunk_reader.hpp"
+#if __has_include("duckdb/common/vector/dictionary_vector.hpp")
+#include "duckdb/common/vector/dictionary_vector.hpp"
+#endif
 #include <hdf5.h>
 #include <string>
 #include <vector>
@@ -56,6 +62,71 @@ public:
 
 	std::vector<ColumnInfo> GetObsColumns();
 	std::vector<ColumnInfo> GetVarColumns();
+
+	// Name of the column that holds the index of the dataframe group at frame_path (AnnData's "_index"
+	// attribute, e.g. "_index" or "cell_id"); "" when the attribute is absent or frame_path is not a group
+	std::string GetDataFrameIndexColumn(const std::string &frame_path);
+
+	// One column of a dataframe (obs, var or raw/var), opened once for a scan: the datasets it reads stay open
+	// (each with its own chunk cache), and a categorical column's categories become a dictionary once. Shared by
+	// the threads that scan the file; destroy it before its reader.
+	struct FrameColumn {
+		enum class Kind : uint8_t { INDEX, DATASET, CATEGORICAL, NULLABLE, COMPOUND, NULL_COLUMN };
+		Kind kind = Kind::NULL_COLUMN;
+		std::string frame_path;
+		std::string name; // original (HDF5) name
+		hid_t data = -1;  // the dataset, a categorical's codes or a nullable's values
+		hid_t mask = -1;  // a nullable's mask
+		// Categorical: the categories, followed by a NULL entry at null_code for missing and NULL categories
+		buffer_ptr<DictionaryEntry> dictionary;
+		sel_t null_code = 0;
+		// A dataset of h5py booleans (an HDF5 enum): ReadFrameCodes reads it as codes 0 (False) and 1 (True)
+		bool bool_codes = false;
+		// Remote files: where the chunks of data and mask are (IndexFrameColumns), to prefetch a unit's rows
+		struct ChunkIndex {
+			bool valid = false;
+			uint64_t chunk_rows = 0;
+			std::vector<H5Chunk> chunks; // sorted by first row
+		};
+		ChunkIndex data_index;
+		ChunkIndex mask_index;
+		// Remote files, a dataset of variable-length strings: its elements as stored (heap IDs), from which a
+		// unit's prefetch finds the global heap collections that hold the unit's strings
+		std::shared_ptr<H5ArrayPlan> strings;
+
+		FrameColumn() = default;
+		FrameColumn(const FrameColumn &) = delete;
+		FrameColumn &operator=(const FrameColumn &) = delete;
+		~FrameColumn();
+	};
+	unique_ptr<FrameColumn> OpenFrameColumn(const std::string &frame_path, const std::string &original_name);
+	//! Rows [offset, offset + count) of a column that is not categorical, into result: a FLAT vector of the scan's
+	//! type with room for count rows
+	void ReadFrameSlab(FrameColumn &column, idx_t offset, idx_t count, Vector &result);
+	//! The listed rows (sorted) of a column that is not categorical, into result (room for rows.size() rows)
+	void ReadFrameSlab(FrameColumn &column, const std::vector<idx_t> &rows, Vector &result);
+	//! Rows [offset, offset + count) of a categorical column, as indexes into its dictionary, or of a bool_codes
+	//! column, as 0 and 1
+	void ReadFrameCodes(FrameColumn &column, idx_t offset, idx_t count, std::vector<sel_t> &codes);
+	//! The listed rows (sorted) of a categorical or bool_codes column, as ReadFrameCodes
+	void ReadFrameCodes(FrameColumn &column, const std::vector<idx_t> &rows, std::vector<sel_t> &codes);
+	//! Before opening the columns of a scan: fetches the members of the columns that are groups (categorical,
+	//! nullable) concurrently, and has the HTTP driver track a read-ahead stream per dataset read (remote files)
+	void PrepareFrameScan(const std::string &frame_path, const std::vector<std::string> &original_names);
+	//! Remote files: reads the chunk indexes of the columns' datasets, all at once a B-tree level at a time
+	void IndexFrameColumns(const std::vector<FrameColumn *> &columns);
+	//! Remote files: fetches the chunks that hold rows [row_lo, row_min_hi) of the columns' datasets, and of the
+	//! rows after them up to row_max_hi while the bytes stay within max_bytes, concurrently, before the reads of
+	//! those rows ask for them one at a time. Returns the row up to which they are fetched.
+	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi,
+	                        idx_t max_bytes);
+	//! Remote files, for listed rows (sorted, from row_lo, known up to rows_hi: obs_idx := or those a filter left):
+	//! when the ones in [row_lo, row_min_hi) need at least half the range's chunk bytes, fetches as the range
+	//! overload (the rows are spread over the range, and likely over the rows after it too). Otherwise fetches their
+	//! chunks and those of the listed rows after them, up to rows_hi, while the bytes stay within max_bytes.
+	//! Returns the row up to which the rows' chunks are fetched.
+	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, const idx_t *rows, idx_t row_count,
+	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes);
 
 	// Read data
 	void ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);
@@ -234,21 +305,74 @@ public:
 		// Type the values are read as. Starts as the stored type (FLOAT, DOUBLE, INTEGER, BIGINT,
 		// UINTEGER or UBIGINT); a caller may widen it and HDF5 converts while reading.
 		LogicalType value_type = LogicalType::DOUBLE;
+		// Sparse: indices and data as read past HDF5 (PlanSparseArrays); null to read them through HDF5
+		std::shared_ptr<const H5ArrayPlan> indices_plan;
+		std::shared_ptr<const H5ArrayPlan> data_plan;
 	};
 	MatrixLayout GetMatrixLayout(const std::string &path);
+
+	// Plans a sparse matrix's indices and data for ReadSparseElements to read past HDF5 (h5_chunk_reader.hpp), so
+	// that threads fetch and decode their elements in parallel; leaves the plans null where HDF5 must read them.
+	// Remote files: the chunk indexes are read a B-tree level at a time. Call before threads read the matrix.
+	void PlanSparseArrays(MatrixLayout &layout);
 
 	// indptr[start, start + count) of a sparse matrix, as int64
 	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result);
 
 	// Elements [lo, hi) of a sparse matrix: their column (CSR) or row (CSC) indices, and their values as
-	// layout.value_type (values holds hi - lo values of that type)
+	// layout.value_type (values holds hi - lo values of that type). With planned arrays, past HDF5, from `fetched`
+	// if given (PrefetchSparseElements).
 	void ReadSparseElements(const MatrixLayout &layout, idx_t lo, idx_t hi, std::vector<int64_t> &indices,
-	                        std::vector<data_t> &values);
+	                        std::vector<data_t> &values, H5RawSource *fetched = nullptr);
+	// With planned arrays: the elements of the runs [lo, hi) (sorted, not overlapping) one after another, past
+	// HDF5, from `fetched` if given. Only the chunks under the runs are fetched, each decoded once.
+	void ReadSparseRuns(const MatrixLayout &layout, const std::vector<std::pair<idx_t, idx_t>> &runs,
+	                    std::vector<int64_t> &indices, std::vector<data_t> &values, H5RawSource *fetched = nullptr);
+	// With planned arrays: fetches what ReadSparseRuns of these element ranges will read, at once; null without
+	// plans. For a remote file, one round of requests for several units.
+	std::shared_ptr<H5RawSource> PrefetchSparseElements(const MatrixLayout &layout,
+	                                                    const std::vector<std::pair<idx_t, idx_t>> &ranges);
+	bool IsRemote() const {
+		return is_remote;
+	}
 
 	// Rows [row_lo, row_hi) of a dense matrix, every column, row-major, as layout.value_type
 	void ReadDenseRows(const MatrixLayout &layout, idx_t row_lo, idx_t row_hi, std::vector<data_t> &values);
 
 private:
+	// HDF5's lock (H5GlobalLock) and, for as long as it is held, this reader's context as the destination of the
+	// log entries of the remote requests HDF5 makes
+	struct LockScope {
+		std::unique_lock<std::recursive_mutex> lock;
+		RemoteLogScope log;
+	};
+	LockScope Lock() const {
+		return LockScope {H5GlobalLock::Acquire(), RemoteLogScope(log_context)};
+	}
+	// The connection this reader was opened for (logging only); readers live in its queries' state
+	ClientContext *log_context = nullptr;
+
+	// The file's bytes for reads past HDF5 (h5_chunk_reader.hpp), from any thread; null if they cannot be read so
+	// (a driver other than local files and the HTTP driver). Made by RawSource(), with HDF5's lock held.
+	std::shared_ptr<H5RawSource> raw_source;
+	bool raw_source_made = false;
+	H5RawSource *RawSource();
+	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time (the nodes stay in the
+	// HTTP driver's extent cache); found is false where they could not be read so (contiguous storage, or another
+	// index). With `layouts`, also each dataset's layout message (Kind::UNSUPPORTED if unread). With HDF5's lock held.
+	std::vector<std::vector<H5Chunk>> ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
+	                                                         std::vector<bool> &found,
+	                                                         std::vector<H5DatasetLayout> *layouts = nullptr);
+	// Remote files, before reading the categories of the categorical columns among `groups`: fetches the global
+	// heap collections that hold them, all at once. Their heap IDs are read and decoded past HDF5 first (through
+	// the extent cache, so that HDF5 then finds the chunk index and the chunks there too). With HDF5's lock held.
+	void PrefetchCategoryHeaps(const std::vector<std::string> &groups);
+	// Remote files, after the chunks of rows [row_lo, row_hi) (or of the listed rows [rows, rows_end) among them)
+	// are prefetched: fetches the global heap collections that hold those rows' strings in the columns with
+	// `strings` plans, all at once, decoding the heap IDs from the prefetched chunks. With HDF5's lock held.
+	void PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi, const idx_t *rows,
+	                         const idx_t *rows_end);
+
 	// Helper to set value in vector based on type
 	static void SetTypedValue(Vector &vec, idx_t row, double value);
 
@@ -277,6 +401,12 @@ private:
 	bool IsDatasetPresent(const std::string &group_name, const std::string &dataset_name);
 	std::vector<std::string> GetGroupMembers(const std::string &group_name);
 
+	// Fetches the object headers of the members of the groups at group_paths concurrently, level by level
+	// (h5_format.hpp; remote files only), so that discovering the columns of a dataframe, which looks up and opens
+	// each member in turn, does not wait a round trip per member
+	void PrefetchMemberHeaders(const std::vector<std::string> &group_paths);
+	bool is_remote = false;
+
 	// Check if a path is a compound dataset (older AnnData format)
 	bool IsCompoundDataset(const std::string &path);
 
@@ -292,6 +422,8 @@ private:
 	struct CategoricalCache {
 		std::vector<std::string> categories;
 		std::vector<bool> is_null;
+		// false if the group lacks codes or categories: the column reads as NULL
+		bool valid = true;
 	};
 
 	// Get cached categories for a categorical column (reads from HDF5 only once). The categories
@@ -328,6 +460,11 @@ private:
 	// harmonized) to. HDF5 enums (h5py booleans) fill a BOOLEAN vector directly, become "True"/"False"
 	// in a VARCHAR vector, and are cast for anything else.
 	void ReadDatasetRange(const std::string &dataset_path, Vector &result, idx_t offset, idx_t count);
+	void ReadDatasetRange(hid_t dataset_id, Vector &result, idx_t offset, idx_t count);
+	// The listed rows (sorted) of an open 1-D dataset
+	void ReadDatasetRows(hid_t dataset_id, Vector &result, const std::vector<idx_t> &rows);
+	// The `count` elements file_space selects of an open 1-D dataset, as ReadDatasetRange converts them
+	void ReadDatasetSelection(hid_t dataset_id, hid_t file_space, Vector &result, idx_t count);
 
 	// Path-parameterized helpers for var/varm (shared between main and raw)
 	size_t GetVarCountAtPath(const std::string &var_path, const std::string &x_path);

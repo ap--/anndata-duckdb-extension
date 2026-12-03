@@ -7,14 +7,14 @@ require anndata
 # An agent connected to the database can only learn what the extension offers by querying duckdb_functions(), so
 # every overload needs a description, an example, categories and real parameter names (not col0, col1, ...).
 
-# 2 scalar functions and 23 table function overloads
+# 2 scalar functions and 25 table function overloads
 query II
 SELECT function_type, count(*) FROM duckdb_functions()
 WHERE function_name LIKE 'anndata%'
 GROUP BY function_type ORDER BY function_type;
 ----
 scalar	2
-table	23
+table	25
 
 # No overload is missing its description (this also catches a description that fails to match its overload)
 query I
@@ -49,9 +49,10 @@ WHERE function_name LIKE 'anndata%'
 # Each overload gets its own description, matched by its argument types: the named schema_mode parameter follows the
 # positional ones, and the optional positional arguments tell the overloads apart
 query T
-SELECT parameters FROM duckdb_functions() WHERE function_name = 'anndata_scan_obs';
+SELECT parameters FROM duckdb_functions() WHERE function_name = 'anndata_scan_obs' ORDER BY len(parameters);
 ----
 [path, schema_mode]
+[path, schema_mode, obs_idx]
 
 query T
 SELECT parameters FROM duckdb_functions() WHERE function_name = 'anndata_scan_x' ORDER BY len(parameters);

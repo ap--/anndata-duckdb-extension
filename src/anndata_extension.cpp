@@ -1,4 +1,6 @@
 #include "include/anndata_extension.hpp"
+#include "include/anndata_settings.hpp"
+#include "include/anndata_logging.hpp"
 #include "include/anndata_storage.hpp"
 #include "include/h5fd_duckdb_fs.hpp"
 #include "anndata_version.hpp"
@@ -85,8 +87,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(db);
 	StorageExtension::Register(config, "anndata", CreateAnndataStorageExtension());
 
-	// Log that the extension is loaded
-	std::cout << "AnnData DuckDB Extension loaded successfully!" << std::endl;
+	RegisterAnndataSettings(config);
+	RegisterRemoteRequestLogging();
 }
 
 void AnndataExtension::Load(ExtensionLoader &loader) {

@@ -27,7 +27,7 @@ ATTACH '${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad' AS httpdata (TYPE
 query I
 SELECT COUNT(*) FROM (SELECT * FROM httpdata.info);
 ----
-15
+17
 
 # =============================================================================
 # Test 2: obs table (cell metadata)
@@ -207,7 +207,7 @@ DETACH httpdata;
 query I
 SELECT COUNT(*) FROM anndata_info('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad');
 ----
-15
+17
 
 # =============================================================================
 # Test 12: Function interface - anndata_scan_obs
@@ -320,3 +320,297 @@ query I
 SELECT COUNT(*) FROM anndata_scan_varp('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad', 'correlations');
 ----
 250
+
+# =============================================================================
+# Test 20: Remote I/O settings - tiny blocks and cache, so that reads span many blocks, coalesced read-ahead
+# requests and evictions, must still return exactly what the local file holds
+# =============================================================================
+
+statement ok
+SET VARIABLE local_x = (SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT]
+                        FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad'));
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+statement ok
+SET anndata_http_cache_size = 262144;
+
+statement ok
+SET anndata_http_prefetch_on_open = 0;
+
+statement ok
+SET anndata_http_concurrency = 3;
+
+statement ok
+SET anndata_http_readahead_streams = 1;
+
+query I
+SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT] = getvariable('local_x')
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+true
+
+# A changed setting opens the file again with it, rather than reusing the cached handle
+statement ok
+SET anndata_http_max_readahead = 65536;
+
+query I
+SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT] = getvariable('local_x')
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+true
+
+statement ok
+RESET anndata_http_block_size;
+
+statement ok
+RESET anndata_http_cache_size;
+
+statement ok
+RESET anndata_http_prefetch_on_open;
+
+statement ok
+RESET anndata_http_concurrency;
+
+statement ok
+RESET anndata_http_readahead_streams;
+
+statement ok
+RESET anndata_http_max_readahead;
+
+# =============================================================================
+# Test 21: The driver's requests are logged as DuckDB HTTP log entries, and counted by anndata_remote_stats()
+# =============================================================================
+
+statement ok
+CALL enable_logging('HTTP', storage = 'memory');
+
+query I
+SELECT COUNT(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_obsm_varm.h5ad');
+----
+100
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT COUNT(*) > 0, bool_and(message LIKE '%test_obsm_varm.h5ad%')
+FROM duckdb_logs WHERE type = 'HTTP' AND message LIKE '%test_obsm_varm%';
+----
+true	true
+
+query III
+SELECT requests > 0, bytes_fetched > 0, reads >= cache_hit_reads
+FROM anndata_remote_stats() WHERE url LIKE '%test_obsm_varm.h5ad';
+----
+true	true	true
+
+# =============================================================================
+# Test 22: anndata_remote_io = 'duckdb' reads through DuckDB's file system (httpfs) and gives the same result
+# =============================================================================
+
+statement ok
+SET anndata_remote_io = 'duckdb';
+
+query I
+SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT] = getvariable('local_x')
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+true
+
+query I
+SELECT COUNT(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_obsm_varm.h5ad');
+----
+100
+
+statement ok
+RESET anndata_remote_io;
+
+# =============================================================================
+# Test 23: obs/var scans of a remote file in small units (chunk indexes parsed, each unit's chunks prefetched),
+# with filters and obs_idx :=
+# return what the local file holds
+# =============================================================================
+
+statement ok
+SET anndata_debug_frame_unit_rows = 7;
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_var('${ANNDATA_TEST_HTTP_ENDPOINT}/test_nullable.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_var('test/data/test_nullable.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_var('${ANNDATA_TEST_HTTP_ENDPOINT}/test_nullable.h5ad'))
+);
+----
+0
+
+query I
+SELECT string_agg(cell_type, ',' ORDER BY obs_idx) = (SELECT string_agg(cell_type, ',' ORDER BY obs_idx)
+                                                      FROM anndata_scan_obs('test/data/test_large_categorical.h5ad'))
+FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_categorical.h5ad');
+----
+true
+
+# Filters on categoricals and obs_idx := read only the matching rows of the remote file
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL)
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+     WHERE cell_type IN ('B cell', 'Dendritic') AND batch IS NOT NULL)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad', obs_idx := [99, 0, 50, 51])
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad') WHERE obs_idx IN (99, 0, 50, 51))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_comprehensive.h5ad') WHERE obs_idx IN (99, 0, 50, 51)
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad', obs_idx := [99, 0, 50, 51]))
+);
+----
+0
+
+statement ok
+RESET anndata_debug_frame_unit_rows;
+
+statement ok
+RESET anndata_http_block_size;
+
+# Test 24: X's data and indices of a remote file read past HDF5 (chunk indexes parsed, chunks fetched concurrently
+# and decoded by the scan's threads), for each filter, match the local file's
+statement ok
+SET threads = 4;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'X', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'X', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/fletcher32', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/fletcher32', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/lzf', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/lzf', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/contiguous', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/contiguous', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/missing_chunks', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/missing_chunks', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/big_endian', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian', obs_idx := [0, 1, 2, 100, 101, 250, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_storage_variants.h5ad', matrix := 'layers/big_endian', obs_idx := [0, 1, 2, 100, 101, 250, 299]))
+);
+----
+0
+
+statement error
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_corrupt_chunk.h5ad');
+----
+Fletcher-32 checksum mismatch
+
+# One thread claims both units of a larger matrix at once, and fetches their chunks in one round
+statement ok
+SET threads = 1;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad'))
+);
+----
+0
+
+# ... in file order
+query I
+SELECT count(*) FROM (
+    SELECT obs_idx, lag(obs_idx) OVER () AS previous
+    FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad')
+) WHERE obs_idx < previous;
+----
+0
+
+statement ok
+RESET threads;

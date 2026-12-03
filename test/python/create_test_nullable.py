@@ -35,8 +35,8 @@ obs columns (in this order):
                                                       nullable-string-array GROUP (values + mask)
   nstr_uniq  string   ['s0', NA, 's2', 's3', 's4', 's5'] -> nullable-string-array group (values + mask)
 
-test_malformed_group.h5ad has obs columns a_ok, m_broken (encoding-type nullable-integer but NO values
-dataset, added with h5py) and zz_last.
+test_malformed_group.h5ad has obs columns a_ok, c_broken (encoding-type categorical with categories but NO
+codes), m_broken (encoding-type nullable-integer but NO values dataset), both added with h5py, and zz_last.
 
 A second file, test_nullable_plain.h5ad, carries the same column names with PLAIN (non-nullable)
 dtypes so multi-file union/intersection over 'test_nullable*.h5ad' exercises type harmonization:
@@ -180,7 +180,12 @@ def main():
         g.attrs['encoding-type'] = 'nullable-integer'
         g.attrs['encoding-version'] = '0.1.0'
         g.create_dataset('mask', data=np.zeros(N_OBS, dtype=bool))
-        f['obs'].attrs['column-order'] = np.array(['a_ok', 'm_broken', 'zz_last'], dtype=object)
+        c = f['obs'].create_group('c_broken')
+        c.attrs['encoding-type'] = 'categorical'
+        c.attrs['encoding-version'] = '0.2.0'
+        c.attrs['ordered'] = False
+        c.create_dataset('categories', data=np.array(['x', 'y'], dtype=object), dtype=h5py.string_dtype())
+        f['obs'].attrs['column-order'] = np.array(['a_ok', 'c_broken', 'm_broken', 'zz_last'], dtype=object)
     print(f"Created {broken_path} (malformed nullable group)")
 
     print(f"Created {output_path}")

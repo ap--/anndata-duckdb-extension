@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`obs_idx := MAP {'file': [...], ...}` selects different cells in each file** of an `anndata_scan_x_long` or
+  `anndata_scan_obs` glob, so an atlas over hundreds of files is one scan rather than a query per file. Keys are a
+  file's path or its name (`_file_name`); files without a key give no cells and `anndata_scan_x_long` does not
+  open them. A list still applies to every file.
+- **WHERE filters on categorical and boolean obs/var columns are pushed into the scan**, and
+  **`anndata_scan_obs(..., obs_idx := [...])` reads only the listed cells.**
+  - A filter on one such column (`=`, `IN`, `LIKE`, `IS NULL`, `coalesce`, ...) is evaluated once per file on
+    the categories. Each 64K-row unit reads the filter columns first, skips the unit when nothing matches, and
+    reads the other columns only for the matching rows. `EXPLAIN` lists them as `Filtered Columns`.
+  - `obs_idx :=` takes a `LIST(BIGINT)` for each file of a glob; `NULL` or `[]` reads nothing.
+  - Remote files prefetch only the chunks holding the selected rows, unless those are most of a unit's.
+  - Census-like obs sorted by dataset, one dataset's cells (2.5%), 4 columns over a 90 ms link: 2.71 s and
+    43 MB → 2.34 s and 23 MB; locally 0.24 s → 0.11 s.
+- **Remote reads can be diagnosed from SQL.**
+  - `CALL enable_logging('HTTP')` now logs every range request of the extension's HTTP/S3 client as an `HTTP`
+    entry in `duckdb_logs`, in httpfs's format. Before, the extension's requests did not appear at all.
+  - `anndata_remote_stats()` returns the counters of each open remote file: reads and block-cache hits,
+    requests, bytes fetched, retries, failed reads, measured latency and throughput, read-ahead cap.
+- **`SET anndata_remote_io = 'duckdb'`** reads remote files through DuckDB's file system (httpfs), so that
+  httpfs's settings, secret providers, logging and caches apply and `gs://` works. The default stays the
+  extension's own client (`'curl'`), which keeps several requests in flight: a 242 MB scan took 6 s with it and
+  32 s through httpfs.
+- **`anndata_info` reports the obs and var index columns** as `obs_index_column` and `var_index_column`
+  (`raw_var_index_column` for raw/var). AnnData names the column holding the cell or gene ids in the dataframe's
+  `_index` attribute. It is `_index` unless the pandas index had a name when the file was written: 11 of the 60
+  smallest eligible CELLxGENE datasets use `indx`, which the scans return as an ordinary column. The rows are
+  omitted when the attribute is absent (old compound-dataset files).
 - **`anndata_scan_x_long(path [, matrix] [, obs_idx])`: expression matrices in long form**, one row per nonzero
   entry (`obs_idx`, `var_idx`, `value` in the stored type).
   - Reads X, `raw` (raw/X) or `layers/<name>`, from CSR, CSC or dense storage, and globs (`_file_name`).
@@ -21,6 +48,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **`anndata_scan_x_long` reads X's data and indices past HDF5, so threads read in parallel.** HDF5 makes one call
+  at a time per process, and the network waits and the decompression happened inside it: more threads were not
+  faster, more processes were.
+  - HDF5 only plans: types, filters, chunk lists (remote: the B-tree read a level at a time, concurrently).
+  - The scan's threads fetch the chunks (remote: concurrent requests on pooled connections, without the HTTP
+    client's lock) and decode them: deflate (zlib, now linked directly), shuffle, Fletcher-32 and LZF.
+  - Remotely a thread fetches several consecutive units (up to 16 MiB) in one round.
+  - Other filters or storage go through HDF5, as does everything with `SET anndata_chunk_reader = false`. A
+    corrupt chunk names the dataset and its file offset.
+  - 98M entries, 8 threads: local 1.66 s → 0.35 s; over a 90 ms, 30 MB/s-per-connection link 6.0 s → 2.4 s
+    (2.0 s with 16 threads), the same with every third cell selected.
+- **`anndata_scan_x_long`'s units read only the selected cells' elements** when the chunk reader reads them:
+  a unit's rows are read as runs into compact buffers, so only the chunks under them are fetched and decoded,
+  each once, and selected rows join a unit however far apart they are (by selected elements, not by span).
+  Before, a unit read everything between its rows across gaps of up to 64K elements. 8.4 % of 100k cells,
+  scattered, 8 threads: 0.59 s → 0.24 s locally.
+- **The categories and string columns of remote obs/var frames are fetched in one round per unit**, not a round
+  trip per column: their heap IDs are decoded past HDF5 to find the global heap collections. 400k cells × 130
+  categorical columns over a 90 ms link: 20 columns 3.2 s → 2.1 s, all columns 8.5 s → 5.0 s.
+- **`anndata_scan_obs`, `anndata_scan_var` and `anndata_scan_raw_var` read only the columns a query uses**
+  (projection pushdown). They read every column for every vector before; CELLxGENE obs frames have 23 to 137
+  columns, and a query typically needs two.
+  - Binding a wide frame of a remote file no longer costs a round trip per column: the group's structures and
+    every column's object header and string attributes are fetched level by level, each level concurrently
+    (`h5_format.cpp`). A categorical column binds from its `encoding-type` alone; one without codes or
+    categories reads as NULL.
+  - The HTTP driver's extent cache, which holds those prefetched ranges, finds a range inside an extent that a
+    later, smaller one overlaps, and evicts least recently used first, so that a wide frame's later prefetches
+    don't evict the headers fetched for it before HDF5 reads them.
+  - 400k cells × 130 columns at 90 ms latency: `DESCRIBE` 5.7 s → 1.7 s, a 2-column scan 9.1 s → 2.1 s.
+- **The obs/var scan reads in large slabs, in parallel, and returns categorical columns as dictionary vectors.**
+  It read 2,048 rows of every column at a time, reopening each dataset (so a chunk was decompressed several
+  times), and copied a category string per row.
+  - Units of 64K rows are read by several threads, in file order; each column of a unit is one read through a
+    dataset handle that stays open.
+  - A categorical column is a dictionary vector over its categories (still VARCHAR).
+  - Remote files: the chunk indexes of the projected columns are read up front, and each unit's chunks, for all
+    columns at once, in one concurrent batch.
+  - 400k cells × 130 columns: a local 4-column scan 1.41 s → 0.14 s; over a 90 ms link 2 columns 9.1 s → 3.1 s.
+- **Remote I/O is configurable, and read-ahead adapts to the link** (`anndata_http_*` settings). The block size
+  (1 MiB), cache size (64 MiB per file), prefetch on open (16 MiB), request concurrency (8), read-ahead streams
+  (4) and the read-ahead window cap were compile-time constants.
+  - `anndata_http_max_readahead` = 0 (the default) sizes the window cap from the link: twice the measured
+    latency × throughput × concurrency, at least 8 MiB (the old fixed cap) and at most half the cache.
+  - Consecutive blocks of a read-ahead window share a request: a 32-block window is 8 requests of 4 blocks,
+    not 32 requests.
+  - `anndata_http_cache_size` was passed to the HTTP driver but ignored; it now sizes the cache.
+  - A remote file is cached per settings and credentials, so a changed setting opens it again.
+  - A full scan of a 242 MB file over a 90 ms, 30 MB/s-per-connection link: 7.3 s → 6.1 s with the defaults,
+    4.4 s with a 256 MiB cache, a 64 MiB window and 16 connections.
 - **Remote reads fetch sequential data concurrently.** The HTTP VFD fetched one 1 MB block per round trip.
   - It now detects sequential miss streams and fetches a growing window of up to 8 blocks with concurrent
     requests. The 16 MB prefetch at open is concurrent too.
@@ -56,6 +133,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **A failed range request ended the query, and its cause was lost.** The HTTP driver made each request once,
+  so one S3 `503 SlowDown`, timeout or dropped connection in an hours-long scan failed it with
+  `HDF5 error in H5Dread(...)`, or, for most reads, with no check at all.
+  - Requests are retried with backoff on curl errors, timeouts and 408/429/5xx, following httpfs's
+    `http_retries`, `http_retry_wait_ms`, `http_retry_backoff`, `http_retry_throttled_wait_ms` and
+    `http_timeout` when httpfs is loaded, with the same defaults otherwise.
+  - `http_timeout` now limits connecting and stalls (below 1 KiB/s), not a request's total time.
+  - A read that still fails raises an `HTTPException` (status code in its extra info) or, for network
+    errors, an `IOException`, naming the URL, byte range, attempts and S3's error code. Lookups that failed
+    this way no longer report the object as missing.
+  - Every `H5Dread` of the reader is checked; a failed read used to leave its buffer uninitialized.
+  - Reads queued behind a request that ran out of retries try once each, so a 12-thread scan fails in
+    seconds rather than repeating the retries twelve times under HDF5's lock.
 - **HTTPS and S3 reads fail on Debian/Ubuntu/Alpine with the Linux release binaries.**
   - Cause: libcurl's default CA bundle is fixed at build time. The manylinux (RHEL) build image bakes in
     `/etc/pki/tls/certs/ca-bundle.crt`, which those distros don't have, and libcurl ignores `SSL_CERT_FILE`.
@@ -79,6 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - What went wrong in v0.16.0: the missing `osx_amd64` artifact failed one deploy job, which cancelled
     four other platform uploads.
   - Re-runs of the cancelled jobs are cancelled again because they inherit the failed matrix.
+- **Loading the extension no longer prints "AnnData DuckDB Extension loaded successfully!" to stdout.** Every
+  process that loaded it printed the line, which ended up in output that tools parse.
 
 ## [0.16.0] - 2026-11-03
 

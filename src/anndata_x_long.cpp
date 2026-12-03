@@ -11,6 +11,7 @@
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include <algorithm>
+#include <deque>
 #include <iterator>
 
 namespace duckdb {
@@ -25,6 +26,9 @@ static constexpr idx_t TARGET_UNIT_ELEMENTS = idx_t(512) * 1024;
 // anndata/h5py chunk sparse arrays in roughly 10-20K elements, so a gap below a few chunks costs about the
 // same as the extra request (or chunk decompression) it saves.
 static constexpr idx_t MAX_GAP_ELEMENTS = idx_t(64) * 1024;
+// Remote files read past HDF5: a thread claims consecutive units up to about this many stored bytes and fetches
+// them in one round of concurrent requests, so that each unit does not wait a round trip of its own
+static constexpr uint64_t REMOTE_CLAIM_BYTES = uint64_t(16) * 1024 * 1024;
 
 //===--------------------------------------------------------------------===//
 // Bind
@@ -37,9 +41,9 @@ struct XLongBindData : public TableFunctionData {
 	LogicalType value_type;
 	idx_t estimated_rows = 0;
 
-	//! Rows from the obs_idx parameter (sorted, unique); bind checked they exist in every file
+	//! Rows from the obs_idx parameter, per file; bind checked they exist in their files
 	bool has_obs_idx = false;
-	vector<idx_t> obs_idx;
+	ObsIdxSelection obs_idx;
 
 	//! Rows that the WHERE filters on obs_idx pushed into this scan can still match: [hint_lo, hint_hi), and
 	//! the listed hint_rows if has_hint_rows. They only narrow what is read; DuckDB applies the filters anyway.
@@ -110,20 +114,20 @@ static unique_ptr<FunctionData> XLongBind(ClientContext &context, TableFunctionB
 	if (obs_param != input.named_parameters.end()) {
 		// NULL selects no cells, as obs_idx = ANY(NULL) would
 		result->has_obs_idx = true;
-		const vector<Value> none;
-		const auto &entries = obs_param->second.IsNull() ? none : ListValue::GetChildren(obs_param->second);
-		for (auto &entry : entries) {
-			if (entry.IsNull()) {
-				continue;
+		result->obs_idx = ParseObsIdxSelection(obs_param->second, result->files);
+		if (result->obs_idx.per_file) {
+			// Only the files with cells to read: the others are not even opened
+			vector<string> files;
+			vector<vector<idx_t>> file_rows;
+			for (idx_t i = 0; i < result->files.size(); i++) {
+				if (!result->obs_idx.file_rows[i].empty()) {
+					files.push_back(result->files[i]);
+					file_rows.push_back(std::move(result->obs_idx.file_rows[i]));
+				}
 			}
-			auto row = entry.GetValue<int64_t>();
-			if (row < 0) {
-				throw InvalidInputException("obs_idx must not be negative, got %lld", row);
-			}
-			result->obs_idx.push_back(static_cast<idx_t>(row));
+			result->files = std::move(files);
+			result->obs_idx.file_rows = std::move(file_rows);
 		}
-		std::sort(result->obs_idx.begin(), result->obs_idx.end());
-		result->obs_idx.erase(std::unique(result->obs_idx.begin(), result->obs_idx.end()), result->obs_idx.end());
 	}
 
 	for (idx_t i = 0; i < result->files.size(); i++) {
@@ -133,19 +137,27 @@ static unique_ptr<FunctionData> XLongBind(ClientContext &context, TableFunctionB
 			throw InvalidInputException("File is not a valid AnnData file: " + file);
 		}
 		auto layout = reader->GetMatrixLayout(result->matrix_path);
-		if (result->has_obs_idx && !result->obs_idx.empty() && result->obs_idx.back() >= layout.n_obs) {
-			throw InvalidInputException("obs_idx %llu is out of range: %s has %llu cells", result->obs_idx.back(), file,
-			                            layout.n_obs);
+		if (result->has_obs_idx) {
+			auto &listed = result->obs_idx.RowsOf(i);
+			if (!listed.empty() && listed.back() >= layout.n_obs) {
+				throw InvalidInputException("obs_idx %llu is out of range: %s has %llu cells", listed.back(), file,
+				                            layout.n_obs);
+			}
 		}
 		result->value_type = i == 0 ? layout.value_type : CombineValueTypes(result->value_type, layout.value_type);
 		idx_t rows = layout.n_elements;
 		if (result->has_obs_idx && layout.n_obs > 0) {
-			rows = static_cast<idx_t>(static_cast<double>(rows) * static_cast<double>(result->obs_idx.size()) /
-			                          static_cast<double>(layout.n_obs));
+			rows =
+			    static_cast<idx_t>(static_cast<double>(rows) * static_cast<double>(result->obs_idx.RowsOf(i).size()) /
+			                       static_cast<double>(layout.n_obs));
 		}
 		result->estimated_rows += rows;
 	}
 
+	if (result->files.empty()) {
+		// A map without cells for any file: nothing is read, and no file says what the values are
+		result->value_type = LogicalType::FLOAT;
+	}
 	if (result->multi_file) {
 		names.emplace_back("_file_name");
 		return_types.emplace_back(LogicalType::VARCHAR);
@@ -400,11 +412,15 @@ static void CheckIndptrRange(const XLongFile &file, idx_t major, idx_t lo, idx_t
 }
 
 //! Groups the selected majors at positions [pos_begin, pos_end) into units: consecutive majors share a read
-//! while the gap between them stays small and the read stays near TARGET_UNIT_ELEMENTS
+//! while the read stays near TARGET_UNIT_ELEMENTS. Read through HDF5, a unit reads the elements between its
+//! majors too, so majors join only across small gaps; read past HDF5 (planned arrays), a unit reads only its
+//! majors' elements, the chunks under them, so any gap is free and the selected elements count.
 static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool merge_gaps) {
+	const bool planned = file.layout.indices_plan && file.layout.data_plan;
 	XLongUnit unit;
 	bool open = false;
 	idx_t previous_hi = 0;
+	idx_t selected = 0;
 	for (idx_t pos = pos_begin; pos < pos_end; pos++) {
 		idx_t major = file.MajorAt(pos);
 		idx_t lo, hi;
@@ -413,11 +429,14 @@ static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool mer
 			CheckIndptrRange(file, major, lo, hi, previous_hi);
 		}
 		previous_hi = hi;
-		if (open && (merge_gaps ? lo - unit.elem_hi <= MAX_GAP_ELEMENTS : lo == unit.elem_hi) &&
-		    hi - unit.elem_lo <= TARGET_UNIT_ELEMENTS) {
+		bool joins = planned ? selected + (hi - lo) <= TARGET_UNIT_ELEMENTS
+		                     : (merge_gaps ? lo - unit.elem_hi <= MAX_GAP_ELEMENTS : lo == unit.elem_hi) &&
+		                           hi - unit.elem_lo <= TARGET_UNIT_ELEMENTS;
+		if (open && joins) {
 			unit.major_hi = major + 1;
 			unit.pos_hi = pos + 1;
 			unit.elem_hi = hi;
+			selected += hi - lo;
 			continue;
 		}
 		if (open) {
@@ -429,11 +448,30 @@ static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool mer
 		unit.pos_hi = pos + 1;
 		unit.elem_lo = lo;
 		unit.elem_hi = hi;
+		selected = hi - lo;
 		open = true;
 	}
 	if (open) {
 		file.units.push_back(unit);
 	}
+}
+
+//! A unit's runs of consecutive elements: its majors' element ranges, joined where they touch
+static vector<std::pair<idx_t, idx_t>> UnitRuns(const XLongFile &file, const XLongUnit &unit) {
+	vector<std::pair<idx_t, idx_t>> runs;
+	for (idx_t pos = unit.pos_lo; pos < unit.pos_hi; pos++) {
+		idx_t lo, hi;
+		file.ElementRange(file.MajorAt(pos), lo, hi);
+		if (lo == hi) {
+			continue;
+		}
+		if (!runs.empty() && runs.back().second == lo) {
+			runs.back().second = hi;
+		} else {
+			runs.emplace_back(lo, hi);
+		}
+	}
+	return runs;
 }
 
 static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindData &bind_data, idx_t file_idx) {
@@ -443,6 +481,11 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 	file->layout = file->reader->GetMatrixLayout(bind_data.matrix_path);
 	file->layout.value_type = bind_data.value_type;
 	auto &layout = file->layout;
+	Value chunk_reader;
+	if (!context.TryGetCurrentSetting("anndata_chunk_reader", chunk_reader) || chunk_reader.IsNull() ||
+	    BooleanValue::Get(chunk_reader)) {
+		file->reader->PlanSparseArrays(layout);
+	}
 
 	idx_t lo = MinValue(bind_data.hint_lo, layout.n_obs);
 	idx_t hi = MaxValue(lo, MinValue(bind_data.hint_hi, layout.n_obs));
@@ -450,10 +493,11 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 		file->all_rows = false;
 		vector<idx_t> listed;
 		if (bind_data.has_obs_idx && bind_data.has_hint_rows) {
-			std::set_intersection(bind_data.obs_idx.begin(), bind_data.obs_idx.end(), bind_data.hint_rows.begin(),
-			                      bind_data.hint_rows.end(), std::back_inserter(listed));
+			auto &rows = bind_data.obs_idx.RowsOf(file_idx);
+			std::set_intersection(rows.begin(), rows.end(), bind_data.hint_rows.begin(), bind_data.hint_rows.end(),
+			                      std::back_inserter(listed));
 		} else {
-			listed = bind_data.has_obs_idx ? bind_data.obs_idx : bind_data.hint_rows;
+			listed = bind_data.has_obs_idx ? bind_data.obs_idx.RowsOf(file_idx) : bind_data.hint_rows;
 		}
 		for (auto row : listed) {
 			if (row >= lo && row < hi) {
@@ -530,11 +574,20 @@ struct XLongLocalState : public LocalTableFunctionState {
 	XLongUnit unit;
 	idx_t batch_index = 0;
 	bool loaded = false;
+	//! Further units claimed with this one (remote files), with their batch indexes, and their fetched chunks
+	shared_ptr<XLongFile> queued_file;
+	std::deque<std::pair<XLongUnit, idx_t>> queued;
+	std::shared_ptr<H5RawSource> fetched;
 	vector<int64_t> indices;
 	vector<data_t> values;
-	//! Emission cursor: the selection position, and the element within its major (INVALID_INDEX: its start)
+	//! Whether indices and values hold only the unit's majors' elements, one major after another (read past
+	//! HDF5), rather than all of [elem_lo, elem_hi)
+	bool compact = false;
+	//! Emission cursor: the selection position, and the element within its major (INVALID_INDEX: its start); with
+	//! compact buffers, where the position's major starts in them
 	idx_t pos = 0;
 	idx_t elem = DConstants::INVALID_INDEX;
+	idx_t compact_offset = 0;
 	//! Targets for columns the query does not project
 	vector<int64_t> scratch_obs;
 	vector<int64_t> scratch_var;
@@ -558,26 +611,73 @@ static unique_ptr<LocalTableFunctionState> XLongInitLocal(ExecutionContext &cont
 	return std::move(result);
 }
 
-//! Hands the next unit to state; false when every file is done
+//! Stored bytes of a unit's indices and data, when they are read past HDF5
+static uint64_t UnitStoredBytes(const XLongFile &file, const XLongUnit &unit) {
+	auto runs = UnitRuns(file, unit);
+	return H5ArrayStoredBytes(*file.layout.indices_plan, runs) + H5ArrayStoredBytes(*file.layout.data_plan, runs);
+}
+
+//! Hands the next unit to state; false when every file is done. A remote file read past HDF5 hands out consecutive
+//! units up to REMOTE_CLAIM_BYTES (at most an even share of those left), whose chunks are then fetched at once.
 static bool ClaimUnit(ClientContext &context, const XLongBindData &bind_data, XLongGlobalState &gstate,
                       XLongLocalState &state) {
-	lock_guard<mutex> guard(gstate.lock);
-	while (gstate.file_idx < bind_data.files.size()) {
-		if (!gstate.file) {
-			gstate.file = PlanFile(context, bind_data, gstate.file_idx);
-			gstate.next_unit = 0;
-		}
-		if (gstate.next_unit < gstate.file->units.size()) {
-			state.file = gstate.file;
-			state.unit = gstate.file->units[gstate.next_unit++];
-			state.batch_index = gstate.next_batch++;
-			state.loaded = false;
-			return true;
-		}
-		gstate.file.reset();
-		gstate.file_idx++;
+	if (!state.queued.empty()) {
+		state.file = state.queued_file;
+		state.unit = state.queued.front().first;
+		state.batch_index = state.queued.front().second;
+		state.queued.pop_front();
+		state.loaded = false;
+		return true;
 	}
-	return false;
+	state.fetched.reset();
+	state.queued_file.reset();
+	{
+		lock_guard<mutex> guard(gstate.lock);
+		while (true) {
+			if (gstate.file_idx >= bind_data.files.size()) {
+				return false;
+			}
+			if (!gstate.file) {
+				gstate.file = PlanFile(context, bind_data, gstate.file_idx);
+				gstate.next_unit = 0;
+			}
+			if (gstate.next_unit < gstate.file->units.size()) {
+				break;
+			}
+			gstate.file.reset();
+			gstate.file_idx++;
+		}
+		auto &file = *gstate.file;
+		state.file = gstate.file;
+		state.unit = file.units[gstate.next_unit++];
+		state.batch_index = gstate.next_batch++;
+		state.loaded = false;
+		if (file.reader->IsRemote() && file.layout.indices_plan && file.layout.data_plan) {
+			idx_t left = file.units.size() - gstate.next_unit;
+			idx_t share = left / MaxValue<idx_t>(1, gstate.max_threads);
+			uint64_t bytes = UnitStoredBytes(file, state.unit);
+			while (state.queued.size() < share && gstate.next_unit < file.units.size()) {
+				auto &next = file.units[gstate.next_unit];
+				bytes += UnitStoredBytes(file, next);
+				if (bytes > REMOTE_CLAIM_BYTES) {
+					break;
+				}
+				state.queued.emplace_back(next, gstate.next_batch++);
+				gstate.next_unit++;
+			}
+		}
+	}
+	if (!state.queued.empty()) {
+		// Outside the claim lock: other threads claim while this one fetches
+		state.queued_file = state.file;
+		auto ranges = UnitRuns(*state.file, state.unit);
+		for (auto &queued : state.queued) {
+			auto runs = UnitRuns(*state.file, queued.first);
+			ranges.insert(ranges.end(), runs.begin(), runs.end());
+		}
+		state.fetched = state.file->reader->PrefetchSparseElements(state.file->layout, ranges);
+	}
+	return true;
 }
 
 static void LoadUnit(XLongLocalState &state) {
@@ -586,11 +686,18 @@ static void LoadUnit(XLongLocalState &state) {
 	if (file.layout.format == MatrixLayout::Format::DENSE) {
 		// Whole rows [major_lo, major_hi), so elem_lo (major_lo * n_var) is where the values start
 		file.reader->ReadDenseRows(file.layout, unit.major_lo, unit.major_hi, state.values);
+		state.compact = false;
+	} else if (file.layout.indices_plan && file.layout.data_plan) {
+		file.reader->ReadSparseRuns(file.layout, UnitRuns(file, unit), state.indices, state.values,
+		                            state.fetched.get());
+		state.compact = true;
 	} else {
 		file.reader->ReadSparseElements(file.layout, unit.elem_lo, unit.elem_hi, state.indices, state.values);
+		state.compact = false;
 	}
 	state.pos = unit.pos_lo;
 	state.elem = DConstants::INVALID_INDEX;
+	state.compact_offset = 0;
 	state.loaded = true;
 }
 
@@ -609,16 +716,18 @@ static idx_t EmitEntries(XLongLocalState &state, int64_t *obs_out, int64_t *var_
 		idx_t major = file.MajorAt(state.pos);
 		idx_t lo, hi;
 		file.ElementRange(major, lo, hi);
+		// Where element lo of this major is in the buffers
+		idx_t base = state.compact ? state.compact_offset : lo - unit.elem_lo;
 		idx_t k = state.elem == DConstants::INVALID_INDEX ? lo : state.elem;
 		for (; k < hi && count < STANDARD_VECTOR_SIZE; k++) {
-			T value = values[k - unit.elem_lo];
+			T value = values[base + (k - lo)];
 			if (value == T(0)) {
 				continue;
 			}
-			idx_t minor = dense ? k - lo : static_cast<idx_t>(state.indices[k - unit.elem_lo]);
+			idx_t minor = dense ? k - lo : static_cast<idx_t>(state.indices[base + (k - lo)]);
 			if (minor >= n_minor) {
 				throw InvalidInputException("Sparse matrix '%s' in %s stores index %lld, outside its %llu %s",
-				                            file.layout.path, file.path, state.indices[k - unit.elem_lo], n_minor,
+				                            file.layout.path, file.path, state.indices[base + (k - lo)], n_minor,
 				                            csc ? "rows" : "columns");
 			}
 			if (csc && !file.RowSelected(minor)) {
@@ -634,6 +743,7 @@ static idx_t EmitEntries(XLongLocalState &state, int64_t *obs_out, int64_t *var_
 		} else {
 			state.pos++;
 			state.elem = DConstants::INVALID_INDEX;
+			state.compact_offset += hi - lo;
 		}
 	}
 	return count;
@@ -739,7 +849,10 @@ static InsertionOrderPreservingMap<string> XLongToString(TableFunctionToStringIn
 	result["Matrix"] = bind_data.matrix_path;
 	string rows;
 	if (bind_data.has_obs_idx || bind_data.has_hint_rows) {
-		idx_t listed = bind_data.has_obs_idx ? bind_data.obs_idx.size() : bind_data.hint_rows.size();
+		// Per file for a list; over all files for a map
+		idx_t listed = !bind_data.has_obs_idx       ? bind_data.hint_rows.size()
+		               : bind_data.obs_idx.per_file ? bind_data.obs_idx.Total(bind_data.files.size())
+		                                            : bind_data.obs_idx.rows.size();
 		if (bind_data.has_obs_idx && bind_data.has_hint_rows) {
 			listed = MinValue<idx_t>(listed, bind_data.hint_rows.size());
 		}
@@ -770,7 +883,8 @@ TableFunction GetAnndataScanXLongFunction(bool with_obs_idx) {
 	if (with_obs_idx) {
 		// A separate overload without a default, because a default is bound like a passed value: an omitted
 		// obs_idx (every row) and a NULL one (no rows, e.g. list() over zero matching cells) must differ
-		function.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::LIST(LogicalType::BIGINT));
+		// A list of cells, or a MAP from file to its cells (ObsIdxSelection)
+		function.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::ANY);
 	}
 	return function;
 }

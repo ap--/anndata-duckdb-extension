@@ -157,7 +157,96 @@ void H5ReaderMultithreaded::ReadXMatrixColumns(
 | `anndata_scan_obsm` | obsm matrices | Medium |
 | `anndata_scan_varm` | varm matrices | Medium |
 
-Note: `anndata_scan_obs` and `anndata_scan_var` are typically narrow (few columns) so projection pushdown provides less benefit.
+| `anndata_scan_obs`, `anndata_scan_var`, `anndata_scan_raw_var` | obs/var DataFrames | High |
+
+`anndata_scan_obs` and `anndata_scan_var` were left out at first as "typically narrow". CELLxGENE obs frames have 23
+to 137 columns, though, and a query usually needs two or three of them (cell type, `is_primary_data`), so every scan
+read 10–50× more than it used. All three now share one scan (`DataFrameScan`) that reads only `column_ids`; a
+`count(*)` projects column 0 (`obs_idx`, or `_file_name` for a glob), which costs no read. A categorical column
+binds as VARCHAR from its `encoding-type` attribute alone; whether its codes and categories exist is checked when
+it is read, and a column without them reads as NULL.
+
+For remote files, binding a wide frame also used to cost a round trip or more per column; see
+[remote-file-access-spec.md](remote-file-access-spec.md#prefetching-hdf5-metadata).
+
+### The obs/var scan (`anndata_frame_scan.cpp`)
+
+It read 2,048 rows of every column per vector, opening (and closing) each dataset every time, so HDF5's chunk
+cache was dropped and a chunk of 8K codes was decompressed four times; and every row of a categorical column
+copied its category string. Now:
+
+- **Units of 64K rows**, claimed by threads in file order; the unit's index is the chunks' batch index, so
+  insertion order holds (`CREATE TABLE AS`, `COPY`). A glob's files are units of one sequence.
+- **Each projected column of a unit is one read** into a slab vector (whole HDF5 chunks, 1–8K rows in
+  CELLxGENE files), and the unit's vectors are zero-copy slices of the slabs.
+- **Datasets stay open** for the scan (`FrameColumn`), with a 4 MiB chunk cache each, so the chunk a unit
+  boundary splits is decompressed once.
+- **Categorical columns are dictionary vectors** over a reusable dictionary of the categories (plus a NULL
+  entry), built once per file: the codes become the selection, and no string is copied per row. The type stays
+  VARCHAR, and DuckDB can hash or compare the dictionary once instead of per row.
+- **Remote files:** opening a file prefetches the members of the projected categorical and nullable groups,
+  then reads the chunk indexes (v1 B-trees) of all projected datasets a level at a time (`h5_format.cpp`). Each
+  unit then fetches the chunks of all its columns in one concurrent batch, extended over further units while they
+  stay under 4 MiB, so a narrow projection takes one round trip for many units. The HTTP driver also tracks a
+  read-ahead stream per projected dataset (`SetRemoteReadaheadStreams`).
+
+400k cells × 130 categorical columns, local file: a 4-column scan took 1.41 s and takes 0.14 s. Over a 90 ms
+link (191 MB file, obs after X): 2 categorical columns 9.1 s → 3.1 s, the two string columns 9.0 s → 2.9 s,
+all 136 columns 9.4 s → 9.5 s. Reading all columns is still dominated by the global heap collections of each
+column's categories, one round trip each, which only decoding the chunks outside HDF5 can find in advance.
+
+### Categories and strings: their global heap collections up front
+
+A variable-length string is stored as a heap ID (a global heap collection's address and an index), so HDF5
+finds where a column's strings are only after it has inflated the chunk that holds the IDs. Remotely each
+categorical column's categories therefore cost one or two round trips in turn (`OpenFrameColumn`), and a
+string column's units a chain of 1 MiB block reads. With the chunk reader (`h5_chunk_reader.cpp`):
+
+- **Categories** (`PrefetchCategoryHeaps`, from `PrepareFrameScan`): the projected categorical columns'
+  `categories` datasets are planned, their chunk indexes and chunks read through the extent cache (where HDF5
+  finds them after), their heap IDs decoded, and every collection they name fetched in one round.
+- **String columns** (`PrefetchStringHeaps`, from `PrefetchFrameRows`): after a unit's chunks are prefetched,
+  the string columns' chunks among them are decoded and the collections of the unit's rows (or listed rows)
+  fetched in one round.
+- A collection larger than its first 4 KiB is prefetched whole, in a second round, so that one extent holds
+  HDF5's read of it.
+
+400k cells × 130 categorical columns over a 90 ms link: 20 columns 3.2 s → 2.1 s, all columns 8.5 s → 5.0 s,
+the `_index` and `observation_joinid` string columns 2.6 s → 2.0 s, `DESCRIBE` 1.7 s → 1.2 s (with 16 × the
+request concurrency for the bind's small requests).
+
+### Filters and `obs_idx :=` in the obs/var scan
+
+A CELLxGENE query rarely wants every cell: `WHERE cell_type = '...'`, `WHERE is_primary_data`, or the cells of
+one dataset. The filter used to run in DuckDB after every row of every projected column had been read.
+
+- **Filters on categorical and boolean columns are pushed into the scan** (`pushdown_complex_filter`): a
+  non-volatile expression over one such column, without parameters or subqueries. Pushed filters stay in the
+  plan as well, so the scan only has to drop rows that no filter could keep.
+- **Evaluated once per file on the column's code domain**, not per row: the categories plus NULL (categorical),
+  or false/true (an HDF5 enum boolean, read as VARCHAR `'True'`/`'False'`). DuckDB's `ExpressionExecutor`
+  selects the accepted codes, so `=`, `IN`, `LIKE`, `IS NULL`, `coalesce` and `NOT` all work, and an expression
+  that fails on a category prunes nothing.
+- **Per unit, the filter columns' codes are read first.** A unit without a match ends there. Otherwise the
+  other columns read only the kept rows (`H5Sselect_elements`): fewer strings are decoded and fewer global-heap
+  collections fetched. `EXPLAIN` lists the pushed columns as `Filtered Columns`.
+- **`obs_idx := [...]`** (keyword-only, `anndata_scan_obs` only) reads only the listed cells of each file. As
+  with `anndata_scan_x_long`, `NULL` or `[]` reads nothing, and an index past a file's rows is an error.
+  Units start at the next listed row, so gaps between listed rows cost nothing; `EXPLAIN` shows
+  `Rows Read: N listed`.
+- **Remote prefetch of listed rows** (`PrefetchFrameRows` over a row list): when a unit's rows need at least
+  half of its chunk bytes, the unit is prefetched as a dense one, with the read-ahead over further units (the
+  matches are spread out, and the next unit likely looks the same). Otherwise only the chunks holding listed
+  rows are fetched: for `obs_idx :=` also those of the rows listed after the unit, within the 4 MiB budget; for
+  rows a filter left, only the unit's, because the later units' matches are not known yet.
+
+400k cells, obs after X, 90 ms latency, 30 MB/s per connection. With `dataset_id` sorted (as Census sorts cells
+by dataset), reading `_index`, `observation_joinid` and two floats for one dataset (2.5% of the cells) took
+2.71 s and 43 MB unpushed, and takes 2.34 s and 23 MB (16 MB of which is the prefetch at open); `main` took
+8.7 s. Locally 0.24 s → 0.11 s. With uniformly random codes every chunk holds a match, so nothing can be skipped
+and the result is the same as unpushed (4.3 s vs 4.4 s, one extra round trip for reading the filter column
+first). `obs_idx :=` with 5 cells reads 32 MB instead of the full scan's 44 MB, in the same 3.15 s, as the
+categories' global heaps (one round trip per column) dominate both.
 
 ## Performance Impact
 

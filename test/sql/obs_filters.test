@@ -1,0 +1,294 @@
+# name: test/sql/obs_filters.test
+# description: WHERE filters on categorical and boolean obs columns, evaluated on their categories, and obs_idx :=
+# group: [sql]
+
+require anndata
+
+# References without any pushdown: materialized copies
+
+statement ok
+CREATE TABLE ref0 AS SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad');
+
+statement ok
+CREATE TABLE ref1 AS SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad');
+
+statement ok
+CREATE TABLE ref2 AS SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union');
+
+statement ok
+CREATE TABLE ref3 AS SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad');
+
+# Units of 2 rows read by 3 threads, so that whole units are skipped and the other columns are read sparsely
+statement ok
+SET anndata_debug_frame_unit_rows = 2;
+
+statement ok
+SET threads = 3;
+
+# Each filter returns what it returns on the reference
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A' EXCEPT ALL SELECT * FROM ref0 WHERE cell_type = 'A')
+    UNION ALL
+    (SELECT * FROM ref0 WHERE cell_type = 'A' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr IS NULL EXCEPT ALL SELECT * FROM ref0 WHERE nstr IS NULL)
+    UNION ALL
+    (SELECT * FROM ref0 WHERE nstr IS NULL EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr IS NULL)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr IS NOT NULL EXCEPT ALL SELECT * FROM ref0 WHERE nstr IS NOT NULL)
+    UNION ALL
+    (SELECT * FROM ref0 WHERE nstr IS NOT NULL EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr IS NOT NULL)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr IN ('p', 'r') EXCEPT ALL SELECT * FROM ref0 WHERE nstr IN ('p', 'r'))
+    UNION ALL
+    (SELECT * FROM ref0 WHERE nstr IN ('p', 'r') EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr IN ('p', 'r'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr LIKE 'q%' EXCEPT ALL SELECT * FROM ref0 WHERE nstr LIKE 'q%')
+    UNION ALL
+    (SELECT * FROM ref0 WHERE nstr LIKE 'q%' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE nstr LIKE 'q%')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A' AND nstr = 'p' EXCEPT ALL SELECT * FROM ref0 WHERE cell_type = 'A' AND nstr = 'p')
+    UNION ALL
+    (SELECT * FROM ref0 WHERE cell_type = 'A' AND nstr = 'p' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A' AND nstr = 'p')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A' OR nstr = 'r' EXCEPT ALL SELECT * FROM ref0 WHERE cell_type = 'A' OR nstr = 'r')
+    UNION ALL
+    (SELECT * FROM ref0 WHERE cell_type = 'A' OR nstr = 'r' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A' OR nstr = 'r')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE NOT (cell_type = 'B') EXCEPT ALL SELECT * FROM ref0 WHERE NOT (cell_type = 'B'))
+    UNION ALL
+    (SELECT * FROM ref0 WHERE NOT (cell_type = 'B') EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE NOT (cell_type = 'B'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE coalesce(nstr, 'none') = 'none' EXCEPT ALL SELECT * FROM ref0 WHERE coalesce(nstr, 'none') = 'none')
+    UNION ALL
+    (SELECT * FROM ref0 WHERE coalesce(nstr, 'none') = 'none' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE coalesce(nstr, 'none') = 'none')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE flag EXCEPT ALL SELECT * FROM ref0 WHERE flag)
+    UNION ALL
+    (SELECT * FROM ref0 WHERE flag EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE flag)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'nope' EXCEPT ALL SELECT * FROM ref0 WHERE cell_type = 'nope')
+    UNION ALL
+    (SELECT * FROM ref0 WHERE cell_type = 'nope' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'nope')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE flag::BOOLEAN EXCEPT ALL SELECT * FROM ref1 WHERE flag::BOOLEAN)
+    UNION ALL
+    (SELECT * FROM ref1 WHERE flag::BOOLEAN EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE flag::BOOLEAN)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE flag = 'True' EXCEPT ALL SELECT * FROM ref1 WHERE flag = 'True')
+    UNION ALL
+    (SELECT * FROM ref1 WHERE flag = 'True' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE flag = 'True')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE NOT flag::BOOLEAN EXCEPT ALL SELECT * FROM ref1 WHERE NOT flag::BOOLEAN)
+    UNION ALL
+    (SELECT * FROM ref1 WHERE NOT flag::BOOLEAN EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE NOT flag::BOOLEAN)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE flag = 'True' AND cell_type = 'A' EXCEPT ALL SELECT * FROM ref1 WHERE flag = 'True' AND cell_type = 'A')
+    UNION ALL
+    (SELECT * FROM ref1 WHERE flag = 'True' AND cell_type = 'A' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable_plain.h5ad') WHERE flag = 'True' AND cell_type = 'A')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union') WHERE flag = 'True' EXCEPT ALL SELECT * FROM ref2 WHERE flag = 'True')
+    UNION ALL
+    (SELECT * FROM ref2 WHERE flag = 'True' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union') WHERE flag = 'True')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union') WHERE cell_type = 'B' AND flag = 'False' EXCEPT ALL SELECT * FROM ref2 WHERE cell_type = 'B' AND flag = 'False')
+    UNION ALL
+    (SELECT * FROM ref2 WHERE cell_type = 'B' AND flag = 'False' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union') WHERE cell_type = 'B' AND flag = 'False')
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union') WHERE nstr IS NULL EXCEPT ALL SELECT * FROM ref2 WHERE nstr IS NULL)
+    UNION ALL
+    (SELECT * FROM ref2 WHERE nstr IS NULL EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable*.h5ad', schema_mode := 'union') WHERE nstr IS NULL)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') WHERE cell_type IN (SELECT DISTINCT cell_type FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') ORDER BY 1 LIMIT 3) EXCEPT ALL SELECT * FROM ref3 WHERE cell_type IN (SELECT DISTINCT cell_type FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') ORDER BY 1 LIMIT 3))
+    UNION ALL
+    (SELECT * FROM ref3 WHERE cell_type IN (SELECT DISTINCT cell_type FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') ORDER BY 1 LIMIT 3) EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') WHERE cell_type IN (SELECT DISTINCT cell_type FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') ORDER BY 1 LIMIT 3))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') WHERE cell_type > 'type_5' EXCEPT ALL SELECT * FROM ref3 WHERE cell_type > 'type_5')
+    UNION ALL
+    (SELECT * FROM ref3 WHERE cell_type > 'type_5' EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_categorical.h5ad') WHERE cell_type > 'type_5')
+);
+----
+0
+
+# The filtered columns show in EXPLAIN
+query II
+EXPLAIN SELECT obs_idx FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE cell_type = 'A' AND nstr = 'p';
+----
+physical_plan	<REGEX>:.*Filtered Columns:.*(cell_type, nstr|nstr, cell_type).*
+
+# A filter on another column type is not pushed
+query II
+EXPLAIN SELECT obs_idx FROM anndata_scan_obs('test/data/test_nullable.h5ad') WHERE n_int > 10;
+----
+physical_plan	<!REGEX>:.*Filtered Columns.*
+
+# obs_idx := reads only the listed cells (order and duplicates do not matter)
+query II
+SELECT obs_idx, cell_type FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := [5, 1, 1, 3]) ORDER BY obs_idx;
+----
+1	B
+3	B
+5	B
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := [0, 2, 3, 5]) WHERE nstr IS NOT NULL
+     EXCEPT ALL SELECT * FROM ref0 WHERE obs_idx IN (0, 2, 3, 5) AND nstr IS NOT NULL)
+    UNION ALL
+    (SELECT * FROM ref0 WHERE obs_idx IN (0, 2, 3, 5) AND nstr IS NOT NULL
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := [0, 2, 3, 5]) WHERE nstr IS NOT NULL)
+);
+----
+0
+
+# Every file of a glob
+query II
+SELECT _file_name, list(obs_idx ORDER BY obs_idx) FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', obs_idx := [19, 0])
+GROUP BY ALL ORDER BY ALL;
+----
+wildcard_sample1.h5ad	[0, 19]
+wildcard_sample2.h5ad	[0, 19]
+wildcard_sample3.h5ad	[0, 19]
+
+query II
+EXPLAIN SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := [0, 2]);
+----
+physical_plan	<REGEX>:.*Rows Read: 2 listed.*
+
+# NULL and empty lists read nothing
+query I
+SELECT count(*) FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := NULL);
+----
+0
+
+query I
+SELECT count(*) FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := []);
+----
+0
+
+statement error
+SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := [6]);
+----
+obs_idx 6 is out of range
+
+statement error
+SELECT * FROM anndata_scan_obs('test/data/test_nullable.h5ad', obs_idx := [-1]);
+----
+obs_idx must not be negative
+
+# var frames too
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_var('test/data/test_comprehensive.h5ad') WHERE chromosome IN ('chr1', 'chr2') AND highly_variable = 'True'
+     EXCEPT ALL SELECT * FROM (FROM anndata_scan_var('test/data/test_comprehensive.h5ad') LIMIT 1000000) WHERE chromosome IN ('chr1', 'chr2') AND highly_variable = 'True')
+    UNION ALL
+    (SELECT * FROM (FROM anndata_scan_var('test/data/test_comprehensive.h5ad') LIMIT 1000000) WHERE chromosome IN ('chr1', 'chr2') AND highly_variable = 'True'
+     EXCEPT ALL SELECT * FROM anndata_scan_var('test/data/test_comprehensive.h5ad') WHERE chromosome IN ('chr1', 'chr2') AND highly_variable = 'True')
+);
+----
+0
+
+query II
+EXPLAIN SELECT var_idx FROM anndata_scan_var('test/data/test_comprehensive.h5ad') WHERE chromosome = 'chr1';
+----
+physical_plan	<REGEX>:.*Filtered Columns:.*chromosome.*
+
+statement ok
+RESET anndata_debug_frame_unit_rows;

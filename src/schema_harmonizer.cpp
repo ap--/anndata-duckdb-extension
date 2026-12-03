@@ -6,11 +6,8 @@
 namespace duckdb {
 
 unique_ptr<H5ReaderMultithreaded> SchemaHarmonizer::CreateReader(ClientContext &context, const string &file_path) {
-	H5FileCache::RemoteConfig config;
-	if (GetS3ConfigFromSecrets(context, file_path, config)) {
-		return make_uniq<H5ReaderMultithreaded>(file_path, &config);
-	}
-	return make_uniq<H5ReaderMultithreaded>(file_path);
+	auto config = GetRemoteConfig(context, file_path);
+	return make_uniq<H5ReaderMultithreaded>(file_path, &config);
 }
 
 LogicalType SchemaHarmonizer::CoerceTypes(const LogicalType &type1, const LogicalType &type2) {

@@ -156,6 +156,54 @@ CREATE SECRET minio_secret (
 ATTACH 's3://bucket/data.h5ad' AS miniodata (TYPE ANNDATA);
 ```
 
+#### Tuning Remote Reads
+
+Remote files are fetched in blocks into a cache per open file. Sequential reads are detected and read ahead
+with several concurrent range requests. These settings apply to files opened after they are set:
+
+| Setting | Default | |
+|---|---|---|
+| `anndata_http_block_size` | 1 MiB | Unit of fetching and caching |
+| `anndata_http_cache_size` | 64 MiB | Block cache per open file (up to 8 files stay open) |
+| `anndata_http_prefetch_on_open` | 16 MiB | Fetched from the start of a file when it is opened; 0 turns it off |
+| `anndata_http_concurrency` | 8 | Range requests in flight per file |
+| `anndata_http_readahead_streams` | 4 | Sequential read streams tracked per file |
+| `anndata_http_max_readahead` | 0 (auto) | Largest read-ahead window in bytes. Auto: at least 8 MiB, or twice the measured latency × throughput × concurrency, at most half the cache |
+
+X's `data` and `indices` (in `anndata_scan_x_long`) are read past HDF5: their chunks are fetched concurrently
+and decoded (deflate, shuffle, Fletcher-32, LZF) by the scan's threads, so that more threads read faster,
+locally and remotely. Other filters and storage go through HDF5, as does everything with
+`SET anndata_chunk_reader = false`.
+
+Failed requests are retried with backoff (curl errors, timeouts, 408, 429 and 5xx answers such as S3's
+503 SlowDown), following httpfs's `http_retries`, `http_retry_wait_ms`, `http_retry_backoff` and
+`http_timeout` settings when httpfs is loaded, and the same defaults (3 retries after 100 ms, 400 ms and
+1.6 s) otherwise. A read that still fails raises an `HTTPException` (or `IOException` for a network error)
+naming the URL, the byte range and the status.
+
+On a high-latency link (another region), a larger cache lets the read-ahead window grow:
+
+```sql
+SET anndata_http_cache_size = 268435456; -- 256 MiB
+```
+
+To see why a remote read is slow, log its requests with DuckDB's HTTP log type, or look at the counters of the
+open files:
+
+```sql
+CALL enable_logging('HTTP', storage = 'memory');
+SELECT count(*) FROM anndata_scan_obs('https://example.com/data.h5ad');
+SELECT message FROM duckdb_logs WHERE type = 'HTTP';  -- one entry per range request
+
+SELECT url, reads, cache_hit_reads, requests, bytes_fetched, retries, latency_ms, throughput_mb_s
+FROM anndata_remote_stats();
+```
+
+The extension reads remote files with its own HTTP/S3 client. `SET anndata_remote_io = 'duckdb'` reads them
+through DuckDB's file system (httpfs) instead, so that httpfs's settings, secret providers, logging and caches
+apply, and `gs://` URLs work. It is slower: httpfs reads one range at a time, and a 242 MB scan that takes 6 s
+with the default took 32 s.
+
 You can also use the function syntax:
 ```sql
 -- Load the extension
@@ -263,6 +311,19 @@ SELECT * FROM anndata_scan_x('data.h5ad');
 SELECT * FROM anndata_scan_x('data.h5ad', 'gene_symbols');
 ```
 
+#### Selecting Cells
+
+WHERE filters on categorical and boolean columns are evaluated on the categories, once per file. The scan then
+reads the other columns only for the matching rows, and skips stretches of cells without a match:
+
+```sql
+SELECT _index, observation_joinid FROM anndata_scan_obs('data.h5ad')
+WHERE dataset_id = '...' AND cell_type IN ('B cell', 'T cell') AND is_primary_data = 'True';
+
+-- Only some cells, by position (each file of a glob)
+SELECT * FROM anndata_scan_obs('data.h5ad', obs_idx := [0, 17, 4711]);
+```
+
 #### Expression Matrices in Long Form
 
 Wide form needs one column per gene, which doesn't scale to tens of thousands of genes. `anndata_scan_x_long`
@@ -285,6 +346,19 @@ SELECT * FROM anndata_scan_x_long('data.h5ad', matrix := 'layers/counts') WHERE 
 
 `obs_idx := NULL` (for example `list()` over zero matching cells) reads no cells. With a glob, a `_file_name`
 column is added and `obs_idx` counts within each file.
+
+Across many files, a MAP from file to cells selects different cells in each, in one scan. Keys are a file's path
+or its name (as in `anndata_scan_obs`'s `_file_name`); files without a key are not read:
+
+```sql
+SET VARIABLE t_cells = (
+    SELECT map(list(file), list(cells)) FROM (
+        SELECT _file_name AS file, list(obs_idx) AS cells
+        FROM anndata_scan_obs('atlas/*.h5ad')
+        WHERE cell_type ILIKE '%T cell%' AND is_primary_data = 'True'
+        GROUP BY ALL));
+SELECT * FROM anndata_scan_x_long('atlas/*.h5ad', matrix := 'raw', obs_idx := getvariable('t_cells'));
+```
 
 #### Dimensional Reductions (obsm/varm)
 
