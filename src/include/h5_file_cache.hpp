@@ -90,7 +90,13 @@ public:
 		size_t concurrency = 8;                  // Range requests in flight per file
 		size_t readahead_streams = 4;            // Sequential miss streams tracked for read-ahead
 		size_t max_readahead = 0;                // Read-ahead window cap in bytes; 0 sizes it from the link
-		int timeout_seconds = 30;
+		// From httpfs's http_timeout, http_retries, http_retry_wait_ms, http_retry_backoff and
+		// http_retry_throttled_wait_ms when httpfs is loaded; these defaults are httpfs's
+		int timeout_seconds = 30; // Connect timeout, and longest stall of a transfer
+		size_t retries = 3;
+		size_t retry_wait_ms = 100;
+		double retry_backoff = 4;
+		size_t retry_throttled_wait_ms = 0;
 
 		// Everything that affects how a file is opened and read, so that a changed setting (or credential) opens
 		// the file again instead of reusing a handle opened with the old one
@@ -101,10 +107,12 @@ public:
 				result += '\x1f';
 			}
 			for (size_t value : {prefetch_size, cache_size, block_size, concurrency, readahead_streams, max_readahead,
-			                     static_cast<size_t>(timeout_seconds), static_cast<size_t>(s3_use_ssl)}) {
+			                     static_cast<size_t>(timeout_seconds), static_cast<size_t>(s3_use_ssl), retries,
+			                     retry_wait_ms, retry_throttled_wait_ms}) {
 				result += std::to_string(value);
 				result += '\x1f';
 			}
+			result += std::to_string(retry_backoff);
 			return result;
 		}
 	};
@@ -162,7 +170,12 @@ public:
 				config.readahead_streams = remote_config->readahead_streams;
 				config.max_readahead = remote_config->max_readahead;
 				config.timeout_seconds = remote_config->timeout_seconds;
+				config.retries = remote_config->retries;
+				config.retry_wait_ms = remote_config->retry_wait_ms;
+				config.retry_backoff = remote_config->retry_backoff;
+				config.retry_throttled_wait_ms = remote_config->retry_throttled_wait_ms;
 			}
+			ClearRemoteReadError();
 			file = H5Fopen_remote(path, config);
 		} else
 #endif
@@ -222,6 +235,11 @@ public:
 				std::string http_error = GetLastHttpErrorMessage();
 				if (!http_error.empty()) {
 					throw std::runtime_error(http_error);
+				}
+				// The file answered, but reading it failed
+				std::string read_error = TakeRemoteReadErrorMessage();
+				if (!read_error.empty()) {
+					throw std::runtime_error("Failed to open remote file: " + read_error);
 				}
 #endif
 				throw std::runtime_error("Failed to open remote file (check URL and credentials): " + path);

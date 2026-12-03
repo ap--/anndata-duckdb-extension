@@ -82,6 +82,25 @@ void ApplyRemoteIOSettings(ClientContext &context, H5FileCache::RemoteConfig &co
 			config.*setting.field = static_cast<size_t>(value.GetValue<uint64_t>());
 		}
 	}
+
+	// httpfs's settings, when httpfs is loaded: a timeout or retry policy set for DuckDB's own HTTP reads applies to
+	// .h5ad files too
+	Value value;
+	if (context.TryGetCurrentSetting("http_timeout", value) && !value.IsNull()) {
+		config.timeout_seconds = static_cast<int>(MinValue<uint64_t>(value.GetValue<uint64_t>(), 86400));
+	}
+	if (context.TryGetCurrentSetting("http_retries", value) && !value.IsNull()) {
+		config.retries = static_cast<size_t>(MinValue<uint64_t>(value.GetValue<uint64_t>(), 1000));
+	}
+	if (context.TryGetCurrentSetting("http_retry_wait_ms", value) && !value.IsNull()) {
+		config.retry_wait_ms = static_cast<size_t>(value.GetValue<uint64_t>());
+	}
+	if (context.TryGetCurrentSetting("http_retry_backoff", value) && !value.IsNull()) {
+		config.retry_backoff = value.GetValue<double>();
+	}
+	if (context.TryGetCurrentSetting("http_retry_throttled_wait_ms", value) && !value.IsNull()) {
+		config.retry_throttled_wait_ms = static_cast<size_t>(value.GetValue<uint64_t>());
+	}
 }
 
 } // namespace duckdb

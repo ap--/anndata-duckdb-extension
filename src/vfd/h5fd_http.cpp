@@ -15,8 +15,10 @@
 #include <iomanip>
 #include <ctime>
 #include <list>
+#include <chrono>
 #include <cmath>
 #include <limits>
+#include <thread>
 #include <unordered_map>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
@@ -77,6 +79,10 @@ static void SetLastTransportError(CURLcode code, const char *detail, const std::
 
 // Get user-friendly error message for HTTP status codes
 std::string GetHttpErrorMessage(long http_code, const std::string &url) {
+	return GetHttpStatusText(http_code) + ": " + url;
+}
+
+std::string GetHttpStatusText(long http_code) {
 	std::string message;
 
 	switch (http_code) {
@@ -124,7 +130,7 @@ std::string GetHttpErrorMessage(long http_code, const std::string &url) {
 		break;
 	}
 
-	return message + ": " + url;
+	return message;
 }
 
 // Get the last HTTP error as a user-friendly message (returns empty string if no error)
@@ -138,6 +144,78 @@ std::string GetLastHttpErrorMessage() {
 // Get the last HTTP error code (returns 0 if no error)
 long GetLastHttpErrorCode() {
 	return g_last_http_error_code;
+}
+
+// The range request that last made a read fail on this thread, kept until taken. HDF5 calls the driver on the
+// thread that called it, so the caller of a failed HDF5 call finds the cause here.
+static thread_local RemoteReadFailure g_last_read_failure;
+static thread_local bool g_has_read_failure = false;
+
+static void SetLastReadFailure(RemoteReadFailure failure) {
+	g_last_read_failure = std::move(failure);
+	g_has_read_failure = true;
+}
+
+bool TakeLastReadFailure(RemoteReadFailure &failure) {
+	if (!g_has_read_failure) {
+		return false;
+	}
+	failure = std::move(g_last_read_failure);
+	g_has_read_failure = false;
+	return true;
+}
+
+void ClearLastReadFailure() {
+	g_has_read_failure = false;
+}
+
+//===--------------------------------------------------------------------===//
+// Retries
+//===--------------------------------------------------------------------===//
+
+// Failures that a later attempt can get past: the connection or the server, not the request
+static bool IsRetryable(CURLcode code, long http_code) {
+	switch (code) {
+	case CURLE_OK:
+		return http_code == 408 || http_code == 429 || http_code >= 500;
+	case CURLE_COULDNT_RESOLVE_PROXY:
+	case CURLE_COULDNT_RESOLVE_HOST:
+	case CURLE_COULDNT_CONNECT:
+	case CURLE_PARTIAL_FILE:
+	case CURLE_OPERATION_TIMEDOUT:
+	case CURLE_SSL_CONNECT_ERROR:
+	case CURLE_GOT_NOTHING:
+	case CURLE_SEND_ERROR:
+	case CURLE_RECV_ERROR:
+#if LIBCURL_VERSION_NUM >= 0x072200 // 7.34.0
+	case CURLE_HTTP2:
+#endif
+#if LIBCURL_VERSION_NUM >= 0x073100 // 7.49.0
+	case CURLE_HTTP2_STREAM:
+#endif
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Waits before attempt `attempt` (1 for the first retry): retry_wait_ms, multiplied by retry_backoff for each further
+// retry. A throttled request (429, 503) starts from retry_throttled_wait_ms if that is longer, as httpfs does.
+static void WaitBeforeRetry(const H5FD_http_fapl_t &config, size_t attempt, long http_code) {
+	bool throttled = http_code == 429 || http_code == 503;
+	double base_ms = static_cast<double>(throttled ? std::max(config.retry_wait_ms, config.retry_throttled_wait_ms)
+	                                               : config.retry_wait_ms);
+	double wait_ms =
+	    base_ms * std::pow(config.retry_backoff > 0 ? config.retry_backoff : 1.0, static_cast<double>(attempt - 1));
+	std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(std::min(wait_ms, 600000.0))));
+}
+
+// Transfer limits: connecting may take timeout_seconds, and a transfer is abandoned once it has received less than
+// 1 KiB/s for timeout_seconds. A total-time limit would also end large reads that are merely slow.
+static void ApplyTimeouts(CURL *curl, const H5FD_http_fapl_t &config) {
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, static_cast<long>(config.timeout_seconds));
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>(config.timeout_seconds));
 }
 
 //===--------------------------------------------------------------------===//
@@ -558,7 +636,7 @@ public:
 		curl_easy_setopt(curl_, CURLOPT_HEADERFUNCTION, HeaderCallback);
 		curl_easy_setopt(curl_, CURLOPT_HEADERDATA, this);
 		curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, 1L);
-		curl_easy_setopt(curl_, CURLOPT_TIMEOUT, static_cast<long>(config_.timeout_seconds));
+		ApplyTimeouts(curl_, config_);
 
 		// SSL options
 		curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 1L);
@@ -573,8 +651,20 @@ public:
 		}
 
 		// Perform HEAD request to get file size
-		error_buffer_[0] = '\0';
-		CURLcode res = curl_easy_perform(curl_);
+		CURLcode res = CURLE_OK;
+		for (size_t attempt = 0;; attempt++) {
+			error_buffer_[0] = '\0';
+			file_size_ = 0;
+			res = curl_easy_perform(curl_);
+			long status = 0;
+			if (res == CURLE_OK) {
+				curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &status);
+			}
+			if (attempt >= config_.retries || !IsRetryable(res, status)) {
+				break;
+			}
+			WaitBeforeRetry(config_, attempt + 1, status);
+		}
 
 		if (headers) {
 			curl_slist_free_all(headers);
@@ -717,7 +807,7 @@ public:
 			size_t block_num = block_offset / cache_.GetBlockSize();
 
 			std::vector<uint8_t> block_data(block_size);
-			if (!FetchRangeIntoBuffer(block_data.data(), block_offset, block_size)) {
+			if (!FetchRangeWithRetries(block_data.data(), block_offset, block_size)) {
 				return false;
 			}
 			block_data.resize(block_size); // Ensure correct size
@@ -824,7 +914,7 @@ public:
 			curl_easy_setopt(easy, CURLOPT_URL, url_.c_str());
 			curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
 			curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
-			curl_easy_setopt(easy, CURLOPT_TIMEOUT, static_cast<long>(config_.timeout_seconds));
+			ApplyTimeouts(easy, config_);
 			curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
 			curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
 			ApplyCaConfig(easy);
@@ -960,11 +1050,16 @@ private:
 		if (config_.timeout_seconds <= 0) {
 			config_.timeout_seconds = 30;
 		}
+		if (config_.retry_backoff < 1) {
+			config_.retry_backoff = 1;
+		}
 		// At least two blocks, so that a read spanning a block boundary fits
 		cache_.Configure(config_.block_size, std::max<size_t>(2, config_.cache_size / config_.block_size));
 		streams_.assign(config_.readahead_streams, ReadStream());
 		next_stream_ = 0;
 	}
+
+	std::chrono::steady_clock::time_point fail_fast_until_ {};
 
 	// Link measurements from completed range requests, as moving averages: the time to the first byte, and the
 	// rate at which one connection then receives
@@ -1068,7 +1163,16 @@ private:
 		return total;
 	}
 
-	bool FetchRangeIntoBuffer(void *buf, size_t offset, size_t size) {
+	struct FetchOutcome {
+		bool ok = false;
+		CURLcode code = CURLE_OK;
+		std::string transport_error;
+		long http_code = 0;
+		std::string body; // start of an error response's body
+	};
+
+	FetchOutcome FetchRangeIntoBuffer(void *buf, size_t offset, size_t size) {
+		FetchOutcome outcome;
 		std::vector<uint8_t> response_buffer;
 		response_buffer.reserve(size);
 
@@ -1080,7 +1184,7 @@ private:
 		curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, WriteCallback);
 		curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &response_buffer);
 
-		// Add S3 authentication headers if needed
+		// Add S3 authentication headers if needed (signed per attempt: the signature covers the time)
 		struct curl_slist *headers = nullptr;
 		if (config_.s3_access_key[0] != '\0') {
 			// Use SigV4 signing - pass URL and range header
@@ -1093,6 +1197,7 @@ private:
 			curl_easy_setopt(curl_, CURLOPT_RANGE, range_curl.str().c_str());
 		}
 
+		error_buffer_[0] = '\0';
 		CURLcode res = curl_easy_perform(curl_);
 
 		if (headers) {
@@ -1103,23 +1208,70 @@ private:
 			curl_easy_setopt(curl_, CURLOPT_RANGE, nullptr);
 		}
 
+		outcome.code = res;
 		if (res != CURLE_OK) {
-			return false;
+			outcome.transport_error = curl_easy_strerror(res);
+			if (error_buffer_[0] != '\0') {
+				outcome.transport_error += std::string(": ") + error_buffer_;
+			}
+			return outcome;
 		}
 
-		long http_code = 0;
-		curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http_code);
-		if (http_code != 206 && http_code != 200) {
-			return false;
+		curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &outcome.http_code);
+		if (outcome.http_code != 206 && outcome.http_code != 200) {
+			outcome.body.assign(response_buffer.begin(),
+			                    response_buffer.begin() +
+			                        static_cast<std::ptrdiff_t>(std::min<size_t>(response_buffer.size(), 1024)));
+			return outcome;
 		}
 
 		if (response_buffer.size() < size) {
-			return false;
+			// The connection ended early: as retryable as a dropped connection
+			outcome.code = CURLE_PARTIAL_FILE;
+			outcome.transport_error =
+			    "received " + std::to_string(response_buffer.size()) + " of " + std::to_string(size) + " bytes";
+			return outcome;
 		}
 		RecordTransfer(curl_, size);
 
 		memcpy(buf, response_buffer.data(), size);
-		return true;
+		outcome.ok = true;
+		return outcome;
+	}
+
+	// Fetches [offset, offset + size), retrying failures that may pass (connection errors, timeouts, 408, 429 and
+	// 5xx answers such as S3's 503 SlowDown) with growing waits. A final failure is recorded for the HDF5 caller.
+	bool FetchRangeWithRetries(void *buf, size_t offset, size_t size) {
+		FetchOutcome outcome;
+		size_t attempt = 0;
+		auto started = std::chrono::steady_clock::now();
+		// Right after a request of this file ran out of retries, the reads queued behind it (other threads of the
+		// same scan, waiting for HDF5) try once each instead of repeating the whole sequence one after another
+		size_t retries = started < fail_fast_until_ ? 0 : config_.retries;
+		while (true) {
+			outcome = FetchRangeIntoBuffer(buf, offset, size);
+			if (outcome.ok) {
+				return true;
+			}
+			if (attempt >= retries || !IsRetryable(outcome.code, outcome.http_code)) {
+				break;
+			}
+			attempt++;
+			WaitBeforeRetry(config_, attempt, outcome.http_code);
+		}
+		if (attempt > 0) {
+			fail_fast_until_ = std::chrono::steady_clock::now() + (std::chrono::steady_clock::now() - started);
+		}
+		RemoteReadFailure failure;
+		failure.url = url_;
+		failure.offset = offset;
+		failure.size = size;
+		failure.http_code = outcome.code == CURLE_OK ? outcome.http_code : 0;
+		failure.transport_error = outcome.transport_error;
+		failure.body = outcome.body;
+		failure.attempts = attempt + 1;
+		SetLastReadFailure(std::move(failure));
+		return false;
 	}
 
 	bool IsS3Url() const {
@@ -1418,6 +1570,10 @@ static H5FD_t *H5FD_http_open(const char *name, unsigned flags, hid_t fapl_id, h
 	config.readahead_streams = defaults.readahead_streams;
 	config.max_readahead = defaults.max_readahead;
 	config.timeout_seconds = defaults.timeout_seconds;
+	config.retries = defaults.retries;
+	config.retry_wait_ms = defaults.retry_wait_ms;
+	config.retry_backoff = defaults.retry_backoff;
+	config.retry_throttled_wait_ms = defaults.retry_throttled_wait_ms;
 	config.s3_use_ssl = true;
 
 	if (fapl_id != H5P_DEFAULT) {
@@ -1628,6 +1784,10 @@ hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {
 	http_config.concurrency = config.concurrency;
 	http_config.readahead_streams = config.readahead_streams;
 	http_config.max_readahead = config.max_readahead;
+	http_config.retries = config.retries;
+	http_config.retry_wait_ms = config.retry_wait_ms;
+	http_config.retry_backoff = config.retry_backoff;
+	http_config.retry_throttled_wait_ms = config.retry_throttled_wait_ms;
 	http_config.timeout_seconds = config.timeout_seconds;
 
 	if (!config.s3_region.empty()) {

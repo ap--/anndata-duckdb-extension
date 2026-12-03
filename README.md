@@ -170,6 +170,12 @@ with several concurrent range requests. These settings apply to files opened aft
 | `anndata_http_readahead_streams` | 4 | Sequential read streams tracked per file |
 | `anndata_http_max_readahead` | 0 (auto) | Largest read-ahead window in bytes. Auto: at least 8 MiB, or twice the measured latency × throughput × concurrency, at most half the cache |
 
+Failed requests are retried with backoff (curl errors, timeouts, 408, 429 and 5xx answers such as S3's
+503 SlowDown), following httpfs's `http_retries`, `http_retry_wait_ms`, `http_retry_backoff` and
+`http_timeout` settings when httpfs is loaded, and the same defaults (3 retries after 100 ms, 400 ms and
+1.6 s) otherwise. A read that still fails raises an `HTTPException` (or `IOException` for a network error)
+naming the URL, the byte range and the status.
+
 On a high-latency link (another region), a larger cache lets the read-ahead window grow:
 
 ```sql

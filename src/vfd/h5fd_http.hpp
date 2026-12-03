@@ -39,7 +39,11 @@ struct RemoteFileConfig {
 	size_t concurrency = 8;                  // Range requests in flight
 	size_t readahead_streams = 4;            // Sequential miss streams tracked
 	size_t max_readahead = 0;                // Read-ahead window cap in bytes; 0 sizes it from the link
-	int timeout_seconds = 30;
+	int timeout_seconds = 30;                // Connect timeout, and longest stall of a transfer
+	size_t retries = 3;                      // Further attempts of a failed request that may succeed
+	size_t retry_wait_ms = 100;              // Wait before the first retry
+	double retry_backoff = 4;                // Each further retry waits this many times longer
+	size_t retry_throttled_wait_ms = 0;      // Smallest first wait after a 429 or 503
 
 	// Check if this is a remote URL
 	bool IsRemote() const {
@@ -69,14 +73,18 @@ hid_t H5FD_http_get_driver_id();
 
 // Configuration structure for HTTP VFD FAPL
 struct H5FD_http_fapl_t {
-	char url[4096];           // Remote URL
-	size_t prefetch_size;     // Initial prefetch size
-	size_t cache_size;        // Block cache size
-	size_t block_size;        // Cache block size
-	size_t concurrency;       // Range requests in flight
-	size_t readahead_streams; // Sequential miss streams tracked
-	size_t max_readahead;     // Read-ahead window cap in bytes (0: sized from the observed link)
-	int timeout_seconds;      // Request timeout
+	char url[4096];                 // Remote URL
+	size_t prefetch_size;           // Initial prefetch size
+	size_t cache_size;              // Block cache size
+	size_t block_size;              // Cache block size
+	size_t concurrency;             // Range requests in flight
+	size_t readahead_streams;       // Sequential miss streams tracked
+	size_t max_readahead;           // Read-ahead window cap in bytes (0: sized from the observed link)
+	int timeout_seconds;            // Connect timeout, and longest stall of a transfer
+	size_t retries;                 // Further attempts of a failed request that may succeed
+	size_t retry_wait_ms;           // Wait before the first retry
+	double retry_backoff;           // Each further retry waits this many times longer
+	size_t retry_throttled_wait_ms; // Smallest first wait after a 429 or 503
 
 	// S3-specific (for s3:// URLs)
 	char s3_region[64];
@@ -106,8 +114,28 @@ std::string GetLastHttpErrorMessage();
 // Clear the last HTTP error
 void ClearLastHttpError();
 
+// A range request that failed (after its retries) while HDF5 read the file
+struct RemoteReadFailure {
+	std::string url;
+	uint64_t offset = 0;
+	uint64_t size = 0;
+	long http_code = 0;          // 0 if no HTTP answer came back
+	std::string transport_error; // curl's error, when there was no answer
+	std::string body;            // start of the error answer's body (S3 puts its error code there)
+	size_t attempts = 0;
+};
+
+// Takes (and forgets) the read failure the driver recorded on this thread; false if there is none
+bool TakeLastReadFailure(RemoteReadFailure &failure);
+
+// Forgets any read failure recorded on this thread
+void ClearLastReadFailure();
+
 // Get user-friendly error message for an HTTP status code
 std::string GetHttpErrorMessage(long http_code, const std::string &url);
+
+// Short description of an HTTP status code, e.g. "Service unavailable"
+std::string GetHttpStatusText(long http_code);
 
 //===--------------------------------------------------------------------===//
 // Helper to open file with appropriate VFD

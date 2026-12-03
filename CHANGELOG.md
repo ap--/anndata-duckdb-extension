@@ -72,6 +72,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **A failed range request ended the query, and its cause was lost.** The HTTP driver made each request once,
+  so one S3 `503 SlowDown`, timeout or dropped connection in an hours-long scan failed it with
+  `HDF5 error in H5Dread(...)`, or, for most reads, with no check at all.
+  - Requests are retried with backoff on curl errors, timeouts and 408/429/5xx, following httpfs's
+    `http_retries`, `http_retry_wait_ms`, `http_retry_backoff`, `http_retry_throttled_wait_ms` and
+    `http_timeout` when httpfs is loaded, with the same defaults otherwise.
+  - `http_timeout` now limits connecting and stalls (below 1 KiB/s), not a request's total time.
+  - A read that still fails raises an `HTTPException` (status code in its extra info) or, for network
+    errors, an `IOException`, naming the URL, byte range, attempts and S3's error code. Lookups that failed
+    this way no longer report the object as missing.
+  - Every `H5Dread` of the reader is checked; a failed read used to leave its buffer uninitialized.
+  - Reads queued behind a request that ran out of retries try once each, so a 12-thread scan fails in
+    seconds rather than repeating the retries twelve times under HDF5's lock.
 - **HTTPS and S3 reads fail on Debian/Ubuntu/Alpine with the Linux release binaries.**
   - Cause: libcurl's default CA bundle is fixed at build time. The manylinux (RHEL) build image bakes in
     `/etc/pki/tls/certs/ca-bundle.crt`, which those distros don't have, and libcurl ignores `SSL_CERT_FILE`.

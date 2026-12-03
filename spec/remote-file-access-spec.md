@@ -485,6 +485,31 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 -- Error: Remote file not found (HTTP 404)
 ```
 
+### Retries and read errors
+
+Every range request (and the HEAD at open) is retried when a later attempt can succeed: curl transport errors
+(connection, DNS, TLS handshake, dropped or stalled transfers, short reads) and 408, 429 and 5xx answers, such
+as S3's `503 SlowDown`.
+
+- **Policy: httpfs's settings,** read when httpfs is loaded, with its defaults otherwise: `http_retries` (3
+  retries), `http_retry_wait_ms` (100 ms before the first retry), `http_retry_backoff` (each further wait 4×
+  longer) and `http_retry_throttled_wait_ms` (smallest first wait after a 429 or 503).
+- **Timeouts:** `http_timeout` (30 s) limits connecting and how long a transfer may stall (below 1 KiB/s). It
+  used to limit a request's total time, which also ended large reads that were merely slow.
+- **Fail fast after a failure:** once a request has used up its retries, the reads queued behind it on the
+  same file (other threads of the scan, waiting for HDF5's lock) try once each for as long as the retries took.
+  Before, a 12-thread scan repeated the whole retry sequence twelve times, one thread after another, before
+  failing.
+- **Read errors name their cause.** HDF5 only learns that a read callback failed, and before, the query failed
+  with `HDF5 error in H5Dread(...)`, or most reads didn't check for a failure at all. The driver now records
+  the failed request per thread (HDF5 calls the driver on the calling thread). Every `H5Dread`, `H5_CHECK`
+  call, link and object lookup and dataset open turns a failure into:
+  - `HTTPException` for an HTTP error answer: status, reason, URL, byte range, attempts and S3's error code;
+    `status_code` and `response_body` are in its extra info. For example:
+    `HTTP 503 (Service unavailable) reading bytes 18874368-19922943 of https://… (4 attempts): SlowDown`.
+  - `IOException` for a transport failure, with curl's error text.
+  Before, a lookup that failed this way reported the object as missing.
+
 ## Security Considerations
 
 1. **Credentials**: Never log or expose S3 credentials

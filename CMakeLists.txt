@@ -162,6 +162,7 @@ set(EXTENSION_SOURCES
     src/anndata_settings.cpp
     src/anndata_storage.cpp
     src/anndata_x_long.cpp
+    src/h5_errors.cpp
     src/h5_matrix_layout.cpp
     src/h5_reader_multithreaded.cpp
     src/glob_handler.cpp

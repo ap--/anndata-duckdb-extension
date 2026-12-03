@@ -166,7 +166,7 @@ H5ReaderMultithreaded::GetCachedCategories(const std::string &group_path) {
 			hssize_t n_mask = H5Sget_simple_extent_npoints(mask_space.get());
 			if (n_mask > 0) {
 				std::vector<int8_t> mask_buf(static_cast<size_t>(n_mask));
-				H5Dread(mask.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, mask_buf.data());
+				H5DreadChecked(mask.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, mask_buf.data());
 				size_t n_apply = std::min(mask_buf.size(), categories.size());
 				for (size_t i = 0; i < n_apply; i++) {
 					is_null[i] = mask_buf[i] != 0;
@@ -193,7 +193,8 @@ H5ReaderMultithreaded::GetCachedCategories(const std::string &group_path) {
 		if (H5Tis_variable_str(cat_dtype.get())) {
 			// Variable-length strings
 			std::vector<char *> str_buffer(cat_dims[0]);
-			H5Dread(cat_dataset.get(), cat_dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT, str_buffer.data());
+			H5DreadChecked(cat_dataset.get(), cat_dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT,
+			               static_cast<void *>(str_buffer.data()));
 
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				if (str_buffer[i]) {
@@ -208,7 +209,7 @@ H5ReaderMultithreaded::GetCachedCategories(const std::string &group_path) {
 			// Fixed-length strings
 			size_t str_size = H5Tget_size(cat_dtype.get());
 			std::vector<char> buffer(cat_dims[0] * str_size);
-			H5Dread(cat_dataset.get(), cat_dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+			H5DreadChecked(cat_dataset.get(), cat_dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				char *str_ptr = buffer.data() + i * str_size;
@@ -221,19 +222,19 @@ H5ReaderMultithreaded::GetCachedCategories(const std::string &group_path) {
 		size_t int_size = H5Tget_size(cat_dtype.get());
 		if (H5Tget_sign(cat_dtype.get()) == H5T_SGN_NONE) {
 			std::vector<uint64_t> uint_cats(cat_dims[0]);
-			H5Dread(cat_dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, uint_cats.data());
+			H5DreadChecked(cat_dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, uint_cats.data());
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				categories.emplace_back(std::to_string(uint_cats[i]));
 			}
 		} else if (int_size <= 4) {
 			std::vector<int32_t> int_cats(cat_dims[0]);
-			H5Dread(cat_dataset.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, int_cats.data());
+			H5DreadChecked(cat_dataset.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, int_cats.data());
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				categories.emplace_back(std::to_string(int_cats[i]));
 			}
 		} else {
 			std::vector<int64_t> int_cats(cat_dims[0]);
-			H5Dread(cat_dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, int_cats.data());
+			H5DreadChecked(cat_dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, int_cats.data());
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				categories.emplace_back(std::to_string(int_cats[i]));
 			}
@@ -243,13 +244,13 @@ H5ReaderMultithreaded::GetCachedCategories(const std::string &group_path) {
 		size_t float_size = H5Tget_size(cat_dtype.get());
 		if (float_size <= 4) {
 			std::vector<float> float_cats(cat_dims[0]);
-			H5Dread(cat_dataset.get(), H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, float_cats.data());
+			H5DreadChecked(cat_dataset.get(), H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, float_cats.data());
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				categories.emplace_back(std::to_string(float_cats[i]));
 			}
 		} else {
 			std::vector<double> double_cats(cat_dims[0]);
-			H5Dread(cat_dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, double_cats.data());
+			H5DreadChecked(cat_dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, double_cats.data());
 			for (size_t i = 0; i < cat_dims[0]; i++) {
 				categories.emplace_back(std::to_string(double_cats[i]));
 			}
@@ -396,8 +397,8 @@ void H5ReaderMultithreaded::ReadCompoundDatasetColumn(const std::string &path, c
 
 		// Read the entire compound data (we'll extract the specific field)
 		std::vector<char> buffer(count * compound_size);
-		herr_t status =
-		    H5Dread(dataset.get(), file_dtype.get(), mem_space.get(), file_space.get(), H5P_DEFAULT, buffer.data());
+		herr_t status = H5DreadChecked(dataset.get(), file_dtype.get(), mem_space.get(), file_space.get(), H5P_DEFAULT,
+		                               buffer.data());
 
 		if (status < 0) {
 			H5Tclose(member_type);
@@ -494,6 +495,9 @@ void H5ReaderMultithreaded::ReadCompoundDatasetColumn(const std::string &path, c
 		}
 
 		H5Tclose(member_type);
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw IOException("Failed to read compound dataset column '" + column_name + "': " + e.what());
 	}
@@ -918,6 +922,9 @@ void H5ReaderMultithreaded::ReadObsColumn(const std::string &column_name, Vector
 
 		// Newer format: /obs is a group with one dataset (or group) per column
 		ReadDataFrameColumn("/obs", column_name, result, offset, count);
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw IOException("Failed to read obs column '" + column_name + "': " + e.what());
 	}
@@ -1064,20 +1071,21 @@ void H5ReaderMultithreaded::ReadCategoricalColumn(const std::string &group_path,
 	std::vector<int32_t> codes_i32(count);
 	if (code_size == 1) {
 		std::vector<int8_t> codes_i8(count);
-		H5Dread(codes_dataset.get(), H5T_NATIVE_INT8, mem_space.get(), codes_space.get(), H5P_DEFAULT, codes_i8.data());
+		H5DreadChecked(codes_dataset.get(), H5T_NATIVE_INT8, mem_space.get(), codes_space.get(), H5P_DEFAULT,
+		               codes_i8.data());
 		for (idx_t i = 0; i < count; i++) {
 			codes_i32[i] = codes_i8[i];
 		}
 	} else if (code_size == 2) {
 		std::vector<int16_t> codes_i16(count);
-		H5Dread(codes_dataset.get(), H5T_NATIVE_INT16, mem_space.get(), codes_space.get(), H5P_DEFAULT,
-		        codes_i16.data());
+		H5DreadChecked(codes_dataset.get(), H5T_NATIVE_INT16, mem_space.get(), codes_space.get(), H5P_DEFAULT,
+		               codes_i16.data());
 		for (idx_t i = 0; i < count; i++) {
 			codes_i32[i] = codes_i16[i];
 		}
 	} else {
-		H5Dread(codes_dataset.get(), H5T_NATIVE_INT32, mem_space.get(), codes_space.get(), H5P_DEFAULT,
-		        codes_i32.data());
+		H5DreadChecked(codes_dataset.get(), H5T_NATIVE_INT32, mem_space.get(), codes_space.get(), H5P_DEFAULT,
+		               codes_i32.data());
 	}
 
 	// Map codes to categories and set in result vector
@@ -1107,7 +1115,7 @@ void H5ReaderMultithreaded::ReadNullableColumn(const std::string &group_path, Ve
 	H5Sselect_hyperslab(mask_space.get(), H5S_SELECT_SET, h_offset, nullptr, h_count, nullptr);
 	H5DataspaceHandle mem_space(1, h_count);
 	std::vector<int8_t> mask(count);
-	H5Dread(mask_dataset.get(), H5T_NATIVE_INT8, mem_space.get(), mask_space.get(), H5P_DEFAULT, mask.data());
+	H5DreadChecked(mask_dataset.get(), H5T_NATIVE_INT8, mem_space.get(), mask_space.get(), H5P_DEFAULT, mask.data());
 
 	auto &validity = compat::FlatVectorValidity(result);
 	for (idx_t i = 0; i < count; i++) {
@@ -1138,7 +1146,8 @@ void H5ReaderMultithreaded::ReadDatasetRange(const std::string &dataset_path, Ve
 		if (H5Tis_variable_str(dtype.get())) {
 			// Variable-length strings
 			std::vector<char *> str_buffer(count);
-			H5Dread(dataset.get(), dtype.get(), mem_space.get(), dataspace.get(), H5P_DEFAULT, str_buffer.data());
+			H5DreadChecked(dataset.get(), dtype.get(), mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               static_cast<void *>(str_buffer.data()));
 
 			// Ensure vector is properly initialized
 			result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -1166,7 +1175,7 @@ void H5ReaderMultithreaded::ReadDatasetRange(const std::string &dataset_path, Ve
 			// Fixed-length strings
 			size_t str_size = H5Tget_size(dtype.get());
 			std::vector<char> buffer(count * str_size);
-			H5Dread(dataset.get(), dtype.get(), mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), dtype.get(), mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
 
 			// Ensure vector is properly initialized
 			result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -1191,25 +1200,29 @@ void H5ReaderMultithreaded::ReadDatasetRange(const std::string &dataset_path, Ve
 		size_t size = H5Tget_size(dtype.get());
 		if (size <= 1) {
 			std::vector<uint8_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_UINT8, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_UINT8, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::UTINYINT(buffer[i]));
 			}
 		} else if (size <= 2) {
 			std::vector<uint16_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_UINT16, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_UINT16, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::USMALLINT(buffer[i]));
 			}
 		} else if (size <= 4) {
 			std::vector<uint32_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_UINT32, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_UINT32, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::UINTEGER(buffer[i]));
 			}
 		} else {
 			std::vector<uint64_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_UINT64, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_UINT64, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::UBIGINT(buffer[i]));
 			}
@@ -1219,25 +1232,29 @@ void H5ReaderMultithreaded::ReadDatasetRange(const std::string &dataset_path, Ve
 		size_t size = H5Tget_size(dtype.get());
 		if (size <= 1) {
 			std::vector<int8_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_INT8, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_INT8, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::TINYINT(buffer[i]));
 			}
 		} else if (size <= 2) {
 			std::vector<int16_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_INT16, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_INT16, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::SMALLINT(buffer[i]));
 			}
 		} else if (size <= 4) {
 			std::vector<int32_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_INT32, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_INT32, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::INTEGER(buffer[i]));
 			}
 		} else {
 			std::vector<int64_t> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_INT64, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::BIGINT(buffer[i]));
 			}
@@ -1247,13 +1264,15 @@ void H5ReaderMultithreaded::ReadDatasetRange(const std::string &dataset_path, Ve
 		size_t size = H5Tget_size(dtype.get());
 		if (size <= 4) {
 			std::vector<float> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_FLOAT, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_FLOAT, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::FLOAT(buffer[i]));
 			}
 		} else {
 			std::vector<double> buffer(count);
-			H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, mem_space.get(), dataspace.get(), H5P_DEFAULT,
+			               buffer.data());
 			for (idx_t i = 0; i < count; i++) {
 				result.SetValue(i, Value::DOUBLE(buffer[i]));
 			}
@@ -1264,7 +1283,7 @@ void H5ReaderMultithreaded::ReadDatasetRange(const std::string &dataset_path, Ve
 		// (bound as VARCHAR) and for any column harmonized to VARCHAR across files, and a cast for
 		// anything else.
 		std::vector<int8_t> buffer(count);
-		H5Dread(dataset.get(), H5T_NATIVE_INT8, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT8, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
 
 		result.SetVectorType(VectorType::FLAT_VECTOR);
 		auto &validity = compat::FlatVectorValidity(result);
@@ -1329,6 +1348,9 @@ void H5ReaderMultithreaded::ReadVarColumnAtPath(const std::string &var_path, con
 
 		// Newer format: var is a group with one dataset (or group) per column - same logic as obs
 		ReadDataFrameColumn(var_path, column_name, result, offset, count);
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw IOException("Failed to read var column '" + column_name + "': " + e.what());
 	}
@@ -1558,7 +1580,8 @@ std::vector<std::string> H5ReaderMultithreaded::GetVarNamesAtPath(const std::str
 						if (H5Tis_variable_str(dtype.get())) {
 							// Variable-length strings
 							std::vector<char *> str_data(var_count);
-							H5Dread(dataset.get(), dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT, str_data.data());
+							H5DreadChecked(dataset.get(), dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT,
+							               static_cast<void *>(str_data.data()));
 							for (idx_t i = 0; i < var_count; i++) {
 								names.push_back(str_data[i] ? std::string(str_data[i]) : "");
 							}
@@ -1567,7 +1590,7 @@ std::vector<std::string> H5ReaderMultithreaded::GetVarNamesAtPath(const std::str
 							// Fixed-length strings
 							size_t str_size = H5Tget_size(dtype.get());
 							std::vector<char> buffer(var_count * str_size);
-							H5Dread(dataset.get(), dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+							H5DreadChecked(dataset.get(), dtype.get(), H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 
 							for (idx_t i = 0; i < var_count; i++) {
 								char *str_ptr = buffer.data() + i * str_size;
@@ -1598,19 +1621,21 @@ std::vector<std::string> H5ReaderMultithreaded::GetVarNamesAtPath(const std::str
 						size_t code_size = H5Tget_size(codes_dtype.get());
 						if (code_size == 1) {
 							std::vector<int8_t> codes8(var_count);
-							H5Dread(codes_dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, codes8.data());
+							H5DreadChecked(codes_dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+							               codes8.data());
 							for (idx_t i = 0; i < var_count; i++) {
 								codes[i] = codes8[i];
 							}
 						} else if (code_size == 2) {
 							std::vector<int16_t> codes16(var_count);
-							H5Dread(codes_dataset.get(), H5T_NATIVE_INT16, H5S_ALL, H5S_ALL, H5P_DEFAULT,
-							        codes16.data());
+							H5DreadChecked(codes_dataset.get(), H5T_NATIVE_INT16, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+							               codes16.data());
 							for (idx_t i = 0; i < var_count; i++) {
 								codes[i] = codes16[i];
 							}
 						} else {
-							H5Dread(codes_dataset.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, codes.data());
+							H5DreadChecked(codes_dataset.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+							               codes.data());
 						}
 
 						for (idx_t i = 0; i < var_count; i++) {
@@ -1906,7 +1931,7 @@ void H5ReaderMultithreaded::ReadXMatrixBatch(idx_t row_start, idx_t row_count, i
 
 		// Read data
 		std::vector<double> buffer(row_count * col_count);
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, mem_space.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
 
 		// Fill output DataChunk in WIDE format
 		// The output should have columns: obs_idx + one column per gene
@@ -1928,6 +1953,9 @@ void H5ReaderMultithreaded::ReadXMatrixBatch(idx_t row_start, idx_t row_count, i
 				gene_vec.SetValue(row, Value::DOUBLE(val));
 			}
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw IOException("Failed to read X matrix batch: " + std::string(e.what()));
 	}
@@ -2115,13 +2143,15 @@ void H5ReaderMultithreaded::ReadObsmMatrix(const std::string &matrix_name, idx_t
 		if (type_class == H5T_FLOAT) {
 			if (type_size <= 4) {
 				std::vector<float> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_FLOAT, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_FLOAT, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::FLOAT(values[i]));
 				}
 			} else {
 				std::vector<double> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::DOUBLE(values[i]));
 				}
@@ -2129,18 +2159,23 @@ void H5ReaderMultithreaded::ReadObsmMatrix(const std::string &matrix_name, idx_t
 		} else if (type_class == H5T_INTEGER) {
 			if (type_size <= 4) {
 				std::vector<int32_t> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_INT32, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_INT32, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::INTEGER(values[i]));
 				}
 			} else {
 				std::vector<int64_t> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_INT64, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::BIGINT(values[i]));
 				}
 			}
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw InvalidInputException("Failed to read obsm matrix %s: %s", matrix_name.c_str(), e.what());
 	}
@@ -2192,13 +2227,15 @@ void H5ReaderMultithreaded::ReadVarmMatrixAtPath(const std::string &varm_path, c
 		if (type_class == H5T_FLOAT) {
 			if (type_size <= 4) {
 				std::vector<float> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_FLOAT, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_FLOAT, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::FLOAT(values[i]));
 				}
 			} else {
 				std::vector<double> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::DOUBLE(values[i]));
 				}
@@ -2206,18 +2243,23 @@ void H5ReaderMultithreaded::ReadVarmMatrixAtPath(const std::string &varm_path, c
 		} else if (type_class == H5T_INTEGER) {
 			if (type_size <= 4) {
 				std::vector<int32_t> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_INT32, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_INT32, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::INTEGER(values[i]));
 				}
 			} else {
 				std::vector<int64_t> values(row_count);
-				H5Dread(dataset.get(), H5T_NATIVE_INT64, memspace.get(), dataspace.get(), H5P_DEFAULT, values.data());
+				H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, memspace.get(), dataspace.get(), H5P_DEFAULT,
+				               values.data());
 				for (idx_t i = 0; i < row_count; i++) {
 					result.SetValue(i, Value::BIGINT(values[i]));
 				}
 			}
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw InvalidInputException("Failed to read varm matrix %s: %s", matrix_name.c_str(), e.what());
 	}
@@ -2387,7 +2429,7 @@ void H5ReaderMultithreaded::ReadLayerMatrix(const std::string &layer_name, idx_t
 
 		// Allocate buffer and read data
 		std::vector<double> buffer(count);
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
 
 		// Set obs_idx column
 		auto &obs_idx_vec = output.data[0];
@@ -2537,7 +2579,7 @@ void H5ReaderMultithreaded::ReadMatrixBatch(const std::string &path, idx_t row_s
 
 		// Read the data
 		std::vector<double> buffer(row_count * col_count);
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
 
 		// Fill the output columns (column 0 is obs_idx, data starts at column 1)
 		for (idx_t row = 0; row < row_count; row++) {
@@ -2735,7 +2777,8 @@ void H5ReaderMultithreaded::ReadMatrixColumns(const std::string &path, idx_t row
 			H5DataspaceHandle memspace(2, mem_dims);
 
 			// Read the column data
-			H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, col_buffer.data());
+			H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT,
+			               col_buffer.data());
 
 			// Fill the output column
 			auto &vec = output.data[out_col];
@@ -2795,7 +2838,7 @@ static std::vector<std::string> ReadArrayAsStrings(hid_t file_handle, const std:
 		// String array
 		if (H5Tis_variable_str(dtype)) {
 			std::vector<char *> str_buffer(total_size);
-			H5Dread(dataset.get(), dtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, str_buffer.data());
+			H5DreadChecked(dataset.get(), dtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, static_cast<void *>(str_buffer.data()));
 			for (hsize_t i = 0; i < total_size; i++) {
 				if (str_buffer[i]) {
 					result.emplace_back(str_buffer[i]);
@@ -2810,7 +2853,7 @@ static std::vector<std::string> ReadArrayAsStrings(hid_t file_handle, const std:
 		} else {
 			size_t str_size = H5Tget_size(dtype);
 			std::vector<char> buffer(total_size * str_size);
-			H5Dread(dataset.get(), dtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), dtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 			for (hsize_t i = 0; i < total_size; i++) {
 				char *str_ptr = buffer.data() + i * str_size;
 				size_t len = strnlen(str_ptr, str_size);
@@ -2819,19 +2862,19 @@ static std::vector<std::string> ReadArrayAsStrings(hid_t file_handle, const std:
 		}
 	} else if (type_class == H5T_INTEGER && H5Tget_sign(dtype) == H5T_SGN_NONE) {
 		std::vector<uint64_t> buffer(total_size);
-		H5Dread(dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 		for (hsize_t i = 0; i < total_size; i++) {
 			result.emplace_back(std::to_string(buffer[i]));
 		}
 	} else if (type_class == H5T_INTEGER) {
 		std::vector<int64_t> buffer(total_size);
-		H5Dread(dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 		for (hsize_t i = 0; i < total_size; i++) {
 			result.emplace_back(std::to_string(buffer[i]));
 		}
 	} else if (type_class == H5T_FLOAT) {
 		std::vector<double> buffer(total_size);
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 		for (hsize_t i = 0; i < total_size; i++) {
 			char buf[32];
 			snprintf(buf, sizeof(buf), "%.6g", buffer[i]);
@@ -2840,7 +2883,7 @@ static std::vector<std::string> ReadArrayAsStrings(hid_t file_handle, const std:
 	} else if (type_class == H5T_ENUM) {
 		// Boolean array
 		std::vector<int8_t> buffer(total_size);
-		H5Dread(dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 		for (hsize_t i = 0; i < total_size; i++) {
 			result.emplace_back((buffer[i] != 0) ? "true" : "false");
 		}
@@ -2896,7 +2939,8 @@ static void CollectUnsItems(hid_t file_handle, const std::string &base_path, con
 				if (type_class == H5T_STRING) {
 					if (H5Tis_variable_str(dtype_id)) {
 						char *str_value = nullptr;
-						H5Dread(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, &str_value);
+						H5DreadChecked(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT,
+						               static_cast<void *>(&str_value));
 						if (str_value) {
 							info.value_str = std::string(str_value);
 							H5free_memory(str_value);
@@ -2904,26 +2948,26 @@ static void CollectUnsItems(hid_t file_handle, const std::string &base_path, con
 					} else {
 						size_t str_size = H5Tget_size(dtype_id);
 						std::vector<char> buffer(str_size + 1, 0);
-						H5Dread(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+						H5DreadChecked(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 						info.value_str = std::string(buffer.data());
 					}
 				} else if (type_class == H5T_INTEGER && H5Tget_sign(dtype_id) == H5T_SGN_NONE) {
 					uint64_t value;
-					H5Dread(dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+					H5DreadChecked(dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 					info.value_str = std::to_string(value);
 				} else if (type_class == H5T_INTEGER) {
 					int64_t value;
-					H5Dread(dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+					H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 					info.value_str = std::to_string(value);
 				} else if (type_class == H5T_FLOAT) {
 					double value;
-					H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+					H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 					char buf[32];
 					snprintf(buf, sizeof(buf), "%.6g", value);
 					info.value_str = buf;
 				} else if (type_class == H5T_ENUM) {
 					int8_t enum_val;
-					H5Dread(dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, &enum_val);
+					H5DreadChecked(dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, &enum_val);
 					info.value_str = (enum_val != 0) ? "true" : "false";
 				}
 				H5Tclose(dtype_id);
@@ -3028,7 +3072,7 @@ Value H5ReaderMultithreaded::ReadUnsScalar(const std::string &key) {
 		// String scalar
 		if (H5Tis_variable_str(dtype_id)) {
 			char *str_value = nullptr;
-			H5Dread(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, &str_value);
+			H5DreadChecked(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, static_cast<void *>(&str_value));
 			if (str_value) {
 				result_value = Value(std::string(str_value));
 				H5free_memory(str_value);
@@ -3037,28 +3081,28 @@ Value H5ReaderMultithreaded::ReadUnsScalar(const std::string &key) {
 			// Fixed-length string
 			size_t str_size = H5Tget_size(dtype_id);
 			std::vector<char> buffer(str_size + 1, 0);
-			H5Dread(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
 			result_value = Value(std::string(buffer.data()));
 		}
 	} else if (type_class == H5T_INTEGER && H5Tget_sign(dtype_id) == H5T_SGN_NONE) {
 		// Unsigned integer scalar
 		uint64_t value;
-		H5Dread(dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+		H5DreadChecked(dataset.get(), H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 		result_value = Value::UBIGINT(value);
 	} else if (type_class == H5T_INTEGER) {
 		// Integer scalar
 		int64_t value;
-		H5Dread(dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 		result_value = Value::BIGINT(value);
 	} else if (type_class == H5T_FLOAT) {
 		// Float scalar
 		double value;
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 		result_value = Value::DOUBLE(value);
 	} else if (type_class == H5T_ENUM) {
 		// Boolean or enum scalar
 		int8_t value;
-		H5Dread(dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT8, H5S_ALL, H5S_ALL, H5P_DEFAULT, &value);
 		result_value = Value::BOOLEAN(value != 0);
 	}
 
@@ -3126,7 +3170,8 @@ void H5ReaderMultithreaded::ReadUnsArray(const std::string &key, Vector &result,
 		if (H5Tis_variable_str(dtype_id)) {
 			// Variable-length strings
 			std::vector<char *> str_buffer(count);
-			H5Dread(dataset.get(), dtype_id, memspace.get(), dataspace.get(), H5P_DEFAULT, str_buffer.data());
+			H5DreadChecked(dataset.get(), dtype_id, memspace.get(), dataspace.get(), H5P_DEFAULT,
+			               static_cast<void *>(str_buffer.data()));
 
 			for (idx_t i = 0; i < count; i++) {
 				if (str_buffer[i]) {
@@ -3140,7 +3185,7 @@ void H5ReaderMultithreaded::ReadUnsArray(const std::string &key, Vector &result,
 			// Fixed-length strings
 			size_t str_size = H5Tget_size(dtype_id);
 			std::vector<char> buffer(count * str_size);
-			H5Dread(dataset.get(), dtype_id, memspace.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
+			H5DreadChecked(dataset.get(), dtype_id, memspace.get(), dataspace.get(), H5P_DEFAULT, buffer.data());
 
 			for (idx_t i = 0; i < count; i++) {
 				char *str_ptr = buffer.data() + i * str_size;
@@ -3156,15 +3201,16 @@ void H5ReaderMultithreaded::ReadUnsArray(const std::string &key, Vector &result,
 	} else if (type_class == H5T_INTEGER) {
 		// Integer array
 		auto data = compat::FlatVectorGetData<int64_t>(result);
-		H5Dread(dataset.get(), H5T_NATIVE_INT64, memspace.get(), dataspace.get(), H5P_DEFAULT, data);
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT64, memspace.get(), dataspace.get(), H5P_DEFAULT, data);
 	} else if (type_class == H5T_FLOAT) {
 		// Float array
 		auto data = compat::FlatVectorGetData<double>(result);
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, data);
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, memspace.get(), dataspace.get(), H5P_DEFAULT, data);
 	} else if (type_class == H5T_ENUM) {
 		// Boolean array
 		std::vector<int8_t> bool_buffer(count);
-		H5Dread(dataset.get(), H5T_NATIVE_INT8, memspace.get(), dataspace.get(), H5P_DEFAULT, bool_buffer.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_INT8, memspace.get(), dataspace.get(), H5P_DEFAULT,
+		               bool_buffer.data());
 
 		auto data = compat::FlatVectorGetData<bool>(result);
 		for (idx_t i = 0; i < count; i++) {
@@ -3276,6 +3322,9 @@ H5ReaderMultithreaded::SparseMatrixInfo H5ReaderMultithreaded::GetObspMatrixInfo
 				info.nnz = data_dims[0];
 			}
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw InvalidInputException("Failed to get obsp matrix info for '%s': %s", key.c_str(), e.what());
 	}
@@ -3326,6 +3375,9 @@ H5ReaderMultithreaded::SparseMatrixInfo H5ReaderMultithreaded::GetVarpMatrixInfo
 				info.nnz = data_dims[0];
 			}
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw InvalidInputException("Failed to get varp matrix info for '%s': %s", key.c_str(), e.what());
 	}
@@ -3358,7 +3410,7 @@ void H5ReaderMultithreaded::ReadObspMatrix(const std::string &key, Vector &row_r
 			hsize_t indptr_dims[1];
 			H5Sget_simple_extent_dims(indptr_space.get(), indptr_dims, nullptr);
 			std::vector<int32_t> indptr(indptr_dims[0]);
-			H5Dread(indptr_ds.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, indptr.data());
+			H5DreadChecked(indptr_ds.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, indptr.data());
 
 			// Find which non-zero elements to read
 			idx_t current_nnz = 0;
@@ -3378,8 +3430,8 @@ void H5ReaderMultithreaded::ReadObspMatrix(const std::string &key, Vector &row_r
 						H5DataspaceHandle indices_file_space(indices_ds.get());
 						H5Sselect_hyperslab(indices_file_space.get(), H5S_SELECT_SET, indices_offset, nullptr,
 						                    indices_count, nullptr);
-						H5Dread(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(), indices_file_space.get(),
-						        H5P_DEFAULT, &col_idx);
+						H5DreadChecked(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(),
+						               indices_file_space.get(), H5P_DEFAULT, &col_idx);
 
 						// Read value
 						float val;
@@ -3389,8 +3441,8 @@ void H5ReaderMultithreaded::ReadObspMatrix(const std::string &key, Vector &row_r
 						H5DataspaceHandle data_file_space(data_ds.get());
 						H5Sselect_hyperslab(data_file_space.get(), H5S_SELECT_SET, data_offset, nullptr, data_count,
 						                    nullptr);
-						H5Dread(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_file_space.get(),
-						        H5P_DEFAULT, &val);
+						H5DreadChecked(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_file_space.get(),
+						               H5P_DEFAULT, &val);
 
 						// Set results
 						row_result.SetValue(result_idx, Value::BIGINT(row));
@@ -3406,6 +3458,9 @@ void H5ReaderMultithreaded::ReadObspMatrix(const std::string &key, Vector &row_r
 			// CSC format - similar but iterate by columns
 			throw NotImplementedException("CSC format for obsp not yet implemented");
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw InvalidInputException("Failed to read obsp matrix '%s': %s", key.c_str(), e.what());
 	}
@@ -3436,7 +3491,7 @@ void H5ReaderMultithreaded::ReadVarpMatrix(const std::string &key, Vector &row_r
 			hsize_t indptr_dims[1];
 			H5Sget_simple_extent_dims(indptr_space.get(), indptr_dims, nullptr);
 			std::vector<int32_t> indptr(indptr_dims[0]);
-			H5Dread(indptr_ds.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, indptr.data());
+			H5DreadChecked(indptr_ds.get(), H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, indptr.data());
 
 			// Find which non-zero elements to read
 			idx_t current_nnz = 0;
@@ -3456,8 +3511,8 @@ void H5ReaderMultithreaded::ReadVarpMatrix(const std::string &key, Vector &row_r
 						H5DataspaceHandle indices_file_space(indices_ds.get());
 						H5Sselect_hyperslab(indices_file_space.get(), H5S_SELECT_SET, indices_offset, nullptr,
 						                    indices_count, nullptr);
-						H5Dread(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(), indices_file_space.get(),
-						        H5P_DEFAULT, &col_idx);
+						H5DreadChecked(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(),
+						               indices_file_space.get(), H5P_DEFAULT, &col_idx);
 
 						// Read value
 						float val;
@@ -3467,8 +3522,8 @@ void H5ReaderMultithreaded::ReadVarpMatrix(const std::string &key, Vector &row_r
 						H5DataspaceHandle data_file_space(data_ds.get());
 						H5Sselect_hyperslab(data_file_space.get(), H5S_SELECT_SET, data_offset, nullptr, data_count,
 						                    nullptr);
-						H5Dread(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_file_space.get(),
-						        H5P_DEFAULT, &val);
+						H5DreadChecked(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_file_space.get(),
+						               H5P_DEFAULT, &val);
 
 						// Set results
 						row_result.SetValue(result_idx, Value::BIGINT(row));
@@ -3484,6 +3539,9 @@ void H5ReaderMultithreaded::ReadVarpMatrix(const std::string &key, Vector &row_r
 			// CSC format - similar but iterate by columns
 			throw NotImplementedException("CSC format for varp not yet implemented");
 		}
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw InvalidInputException("Failed to read varp matrix '%s': %s", key.c_str(), e.what());
 	}
@@ -3520,14 +3578,14 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 
 		if (dtype_size <= 4) {
 			std::vector<int32_t> indptr32(obs_count + 1);
-			H5Dread(indptr_ds.get(), H5T_NATIVE_INT32, indptr_mem_space.get(), indptr_space.get(), H5P_DEFAULT,
-			        indptr32.data());
+			H5DreadChecked(indptr_ds.get(), H5T_NATIVE_INT32, indptr_mem_space.get(), indptr_space.get(), H5P_DEFAULT,
+			               indptr32.data());
 			for (size_t i = 0; i < indptr32.size(); i++) {
 				indptr[i] = indptr32[i];
 			}
 		} else {
-			H5Dread(indptr_ds.get(), H5T_NATIVE_INT64, indptr_mem_space.get(), indptr_space.get(), H5P_DEFAULT,
-			        indptr.data());
+			H5DreadChecked(indptr_ds.get(), H5T_NATIVE_INT64, indptr_mem_space.get(), indptr_space.get(), H5P_DEFAULT,
+			               indptr.data());
 		}
 
 		// For each observation, read its sparse data
@@ -3547,8 +3605,8 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 			H5DataspaceHandle indices_space(indices_ds.get());
 			H5Sselect_hyperslab(indices_space.get(), H5S_SELECT_SET, indices_offset, nullptr, indices_count, nullptr);
 			H5DataspaceHandle indices_mem_space(1, indices_count);
-			H5Dread(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(), indices_space.get(), H5P_DEFAULT,
-			        col_indices.data());
+			H5DreadChecked(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(), indices_space.get(),
+			               H5P_DEFAULT, col_indices.data());
 
 			// Read data values
 			std::vector<double> row_data(nnz);
@@ -3564,14 +3622,14 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 				size_t data_size = H5Tget_size(data_dtype.get());
 				if (data_size <= 4) {
 					std::vector<float> float_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        float_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
+					               float_data.data());
 					for (size_t i = 0; i < float_data.size(); i++) {
 						row_data[i] = static_cast<double>(float_data[i]);
 					}
 				} else {
-					H5Dread(data_ds.get(), H5T_NATIVE_DOUBLE, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        row_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_DOUBLE, data_mem_space.get(), data_space.get(),
+					               H5P_DEFAULT, row_data.data());
 				}
 			} else if (type_class == H5T_INTEGER && H5Tget_sign(data_dtype.get()) == H5T_SGN_NONE) {
 				// Unsigned data: a signed read would saturate at 2^31 / 2^63 (values above 2^53 still pass
@@ -3579,15 +3637,15 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 				size_t data_size = H5Tget_size(data_dtype.get());
 				if (data_size <= 4) {
 					std::vector<uint32_t> uint_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_UINT32, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        uint_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_UINT32, data_mem_space.get(), data_space.get(),
+					               H5P_DEFAULT, uint_data.data());
 					for (size_t i = 0; i < uint_data.size(); i++) {
 						row_data[i] = static_cast<double>(uint_data[i]);
 					}
 				} else {
 					std::vector<uint64_t> uint_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_UINT64, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        uint_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_UINT64, data_mem_space.get(), data_space.get(),
+					               H5P_DEFAULT, uint_data.data());
 					for (size_t i = 0; i < uint_data.size(); i++) {
 						row_data[i] = static_cast<double>(uint_data[i]);
 					}
@@ -3596,15 +3654,15 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 				size_t data_size = H5Tget_size(data_dtype.get());
 				if (data_size <= 4) {
 					std::vector<int32_t> int_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_INT32, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        int_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_INT32, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
+					               int_data.data());
 					for (size_t i = 0; i < int_data.size(); i++) {
 						row_data[i] = static_cast<double>(int_data[i]);
 					}
 				} else {
 					std::vector<int64_t> int_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_INT64, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        int_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_INT64, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
+					               int_data.data());
 					for (size_t i = 0; i < int_data.size(); i++) {
 						row_data[i] = static_cast<double>(int_data[i]);
 					}
@@ -3661,13 +3719,13 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 
 			if (dtype_size <= 4) {
 				std::vector<int32_t> indptr32(2);
-				H5Dread(indptr_ds.get(), H5T_NATIVE_INT32, indptr_mem_space.get(), indptr_space.get(), H5P_DEFAULT,
-				        indptr32.data());
+				H5DreadChecked(indptr_ds.get(), H5T_NATIVE_INT32, indptr_mem_space.get(), indptr_space.get(),
+				               H5P_DEFAULT, indptr32.data());
 				col_indptr[0] = indptr32[0];
 				col_indptr[1] = indptr32[1];
 			} else {
-				H5Dread(indptr_ds.get(), H5T_NATIVE_INT64, indptr_mem_space.get(), indptr_space.get(), H5P_DEFAULT,
-				        col_indptr.data());
+				H5DreadChecked(indptr_ds.get(), H5T_NATIVE_INT64, indptr_mem_space.get(), indptr_space.get(),
+				               H5P_DEFAULT, col_indptr.data());
 			}
 
 			int64_t col_start_idx = col_indptr[0];
@@ -3685,8 +3743,8 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 			H5DataspaceHandle indices_space(indices_ds.get());
 			H5Sselect_hyperslab(indices_space.get(), H5S_SELECT_SET, indices_offset, nullptr, indices_count, nullptr);
 			H5DataspaceHandle indices_mem_space(1, indices_count);
-			H5Dread(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(), indices_space.get(), H5P_DEFAULT,
-			        row_indices.data());
+			H5DreadChecked(indices_ds.get(), H5T_NATIVE_INT32, indices_mem_space.get(), indices_space.get(),
+			               H5P_DEFAULT, row_indices.data());
 
 			// Read data values
 			std::vector<double> col_data(nnz);
@@ -3702,14 +3760,14 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 				size_t data_size = H5Tget_size(data_dtype.get());
 				if (data_size <= 4) {
 					std::vector<float> float_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        float_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_FLOAT, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
+					               float_data.data());
 					for (size_t i = 0; i < float_data.size(); i++) {
 						col_data[i] = static_cast<double>(float_data[i]);
 					}
 				} else {
-					H5Dread(data_ds.get(), H5T_NATIVE_DOUBLE, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        col_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_DOUBLE, data_mem_space.get(), data_space.get(),
+					               H5P_DEFAULT, col_data.data());
 				}
 			} else if (type_class == H5T_INTEGER && H5Tget_sign(data_dtype.get()) == H5T_SGN_NONE) {
 				// Unsigned data: a signed read would saturate at 2^31 / 2^63 (values above 2^53 still pass
@@ -3717,15 +3775,15 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 				size_t data_size = H5Tget_size(data_dtype.get());
 				if (data_size <= 4) {
 					std::vector<uint32_t> uint_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_UINT32, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        uint_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_UINT32, data_mem_space.get(), data_space.get(),
+					               H5P_DEFAULT, uint_data.data());
 					for (size_t i = 0; i < uint_data.size(); i++) {
 						col_data[i] = static_cast<double>(uint_data[i]);
 					}
 				} else {
 					std::vector<uint64_t> uint_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_UINT64, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        uint_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_UINT64, data_mem_space.get(), data_space.get(),
+					               H5P_DEFAULT, uint_data.data());
 					for (size_t i = 0; i < uint_data.size(); i++) {
 						col_data[i] = static_cast<double>(uint_data[i]);
 					}
@@ -3734,15 +3792,15 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseMatrixC
 				size_t data_size = H5Tget_size(data_dtype.get());
 				if (data_size <= 4) {
 					std::vector<int32_t> int_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_INT32, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        int_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_INT32, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
+					               int_data.data());
 					for (size_t i = 0; i < int_data.size(); i++) {
 						col_data[i] = static_cast<double>(int_data[i]);
 					}
 				} else {
 					std::vector<int64_t> int_data(nnz);
-					H5Dread(data_ds.get(), H5T_NATIVE_INT64, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
-					        int_data.data());
+					H5DreadChecked(data_ds.get(), H5T_NATIVE_INT64, data_mem_space.get(), data_space.get(), H5P_DEFAULT,
+					               int_data.data());
 					for (size_t i = 0; i < int_data.size(); i++) {
 						col_data[i] = static_cast<double>(int_data[i]);
 					}
@@ -3896,7 +3954,10 @@ void H5ReaderMultithreaded::ReadDenseMatrix(const std::string &path, idx_t obs_s
 		values.resize(obs_count * var_count);
 
 		// Read data as double
-		H5Dread(dataset.get(), H5T_NATIVE_DOUBLE, mem_space.get(), dataspace.get(), H5P_DEFAULT, values.data());
+		H5DreadChecked(dataset.get(), H5T_NATIVE_DOUBLE, mem_space.get(), dataspace.get(), H5P_DEFAULT, values.data());
+	} catch (const Exception &) {
+		// Already a DuckDB error, such as a failed remote read: keep its type and message
+		throw;
 	} catch (const std::exception &e) {
 		throw IOException("Failed to read dense matrix at " + path + ": " + e.what());
 	}
