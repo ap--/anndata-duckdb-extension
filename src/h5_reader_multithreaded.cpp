@@ -1,5 +1,6 @@
 #include "include/h5_reader_multithreaded.hpp"
 #include "include/duckdb_compat.hpp"
+#include "include/h5_format.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
@@ -48,6 +49,8 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 
 	// Get shared file handle from cache
 	log_context = remote_config ? remote_config->context : nullptr;
+	is_remote = file_path.rfind("http://", 0) == 0 || file_path.rfind("https://", 0) == 0 ||
+	            file_path.rfind("s3://", 0) == 0 || file_path.rfind("s3a://", 0) == 0;
 	try {
 		RemoteLogScope log_scope(log_context);
 		file_handle = H5FileCache::Open(file_path, remote_config);
@@ -132,6 +135,28 @@ std::vector<std::string> H5ReaderMultithreaded::GetGroupMembers(const std::strin
 	return members;
 }
 
+void H5ReaderMultithreaded::PrefetchMemberHeaders(const std::vector<std::string> &group_paths) {
+	if (!is_remote) {
+		return;
+	}
+	try {
+		H5RawReader reader(*file_handle);
+		if (!reader.Valid()) {
+			return;
+		}
+		std::vector<uint64_t> addresses;
+		for (auto &path : group_paths) {
+			auto address = H5ObjectHeaderAddress(*file_handle, path);
+			if (address != HADDR_UNDEF) {
+				addresses.push_back(address);
+			}
+		}
+		H5PrefetchGroupMembers(reader, addresses);
+	} catch (const std::exception &) {
+		// Only an optimization: HDF5 reads whatever is missing itself
+	}
+}
+
 // Helper method to get cached categories for a categorical column
 // This avoids re-reading categories from HDF5 for every chunk
 const H5ReaderMultithreaded::CategoricalCache &
@@ -147,6 +172,12 @@ H5ReaderMultithreaded::GetCachedCategories(const std::string &group_path) {
 	std::vector<bool> is_null;
 
 	std::string categories_path = group_path + "/categories";
+	if (!H5LinkExists(*file_handle, categories_path) || !H5LinkExists(*file_handle, group_path + "/codes")) {
+		// Claims to be categorical (encoding-type), but is not readable as such
+		CategoricalCache invalid;
+		invalid.valid = false;
+		return categorical_cache[group_path] = std::move(invalid);
+	}
 	if (H5GetObjectType(*file_handle, categories_path) == H5O_TYPE_GROUP) {
 		// nullable-string-array: values + mask (pandas string columns under allow_write_nullable_strings)
 		H5DatasetHandle values(*file_handle, categories_path + "/values");
@@ -776,6 +807,7 @@ std::vector<H5ReaderMultithreaded::ColumnInfo> H5ReaderMultithreaded::GetObsColu
 	seen_names.insert("obs_idx");
 
 	try {
+		PrefetchMemberHeaders({"/obs"});
 		auto members = GetGroupMembers("/obs");
 
 		for (const auto &member : members) {
@@ -862,6 +894,7 @@ H5ReaderMultithreaded::GetVarColumnsAtPath(const std::string &var_path, const st
 	seen_names.insert(idx_col_name);
 
 	try {
+		PrefetchMemberHeaders({var_path});
 		auto members = GetGroupMembers(var_path);
 
 		for (const auto &member : members) {
@@ -975,6 +1008,13 @@ H5ReaderMultithreaded::GetColumnGroupEncoding(const std::string &group_path) {
 	ColumnGroupEncoding encoding = ColumnGroupEncoding::UNKNOWN;
 	H5GroupHandle group(*file_handle, group_path);
 	std::string encoding_type = ReadStringAttribute(group.get(), "encoding-type");
+	if (encoding_type == "categorical") {
+		// Binding a categorical column only needs its type, VARCHAR: whether codes and categories are really there is
+		// checked when the column is read (GetCachedCategories), which saves two lookups in the group's link storage
+		// per column at bind, each a round trip for a remote file
+		group_encoding_cache[group_path] = ColumnGroupEncoding::CATEGORICAL;
+		return ColumnGroupEncoding::CATEGORICAL;
+	}
 	bool has_categories = H5LinkExists(group.get(), "categories") && H5LinkExists(group.get(), "codes");
 	bool has_values_mask = H5LinkExists(group.get(), "values") && H5LinkExists(group.get(), "mask");
 	if (encoding_type == "categorical" && has_categories) {
@@ -1057,6 +1097,14 @@ void H5ReaderMultithreaded::ReadCategoricalColumn(const std::string &group_path,
 	// Get cached categories (reads from HDF5 only on first call)
 	const auto &cache = GetCachedCategories(group_path);
 	const auto &categories = cache.categories;
+	if (!cache.valid) {
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		auto &validity = compat::FlatVectorValidity(result);
+		for (idx_t i = 0; i < count; i++) {
+			validity.SetInvalid(i);
+		}
+		return;
+	}
 
 	// Read codes for the requested range - detect code dtype
 	H5DatasetHandle codes_dataset(*file_handle, group_path + "/codes");
@@ -1610,7 +1658,8 @@ std::vector<std::string> H5ReaderMultithreaded::GetVarNamesAtPath(const std::str
 				// be a nullable-string-array group. GetCachedCategories handles both layouts.
 				std::string group_path = var_path + "/" + column_name;
 				if (H5GetObjectType(*file_handle, group_path) == H5O_TYPE_GROUP &&
-				    GetColumnGroupEncoding(group_path) == ColumnGroupEncoding::CATEGORICAL) {
+				    GetColumnGroupEncoding(group_path) == ColumnGroupEncoding::CATEGORICAL &&
+				    GetCachedCategories(group_path).valid) {
 					const auto &cache = GetCachedCategories(group_path);
 
 					H5DatasetHandle codes_dataset(*file_handle, group_path + "/codes");

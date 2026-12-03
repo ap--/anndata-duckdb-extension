@@ -485,6 +485,47 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 -- Error: Remote file not found (HTTP 404)
 ```
 
+### Prefetching HDF5 metadata
+
+Binding `anndata_scan_obs` looks up and opens every column of the frame. HDF5 walks the structures one read at a
+time: the group's symbol table B-tree and nodes, the local heap with the names, each member's object header and
+its continuation, and the global heap collection holding each string attribute (`encoding-type`). In a remote
+file these are spread through the obs region, and since HDF5 lists members in name order, not file order,
+read-ahead does not catch them: binding a 137-column CELLxGENE obs took 43 s.
+
+`h5_format.cpp` parses those structures itself (object headers v1/v2, v1 group B-trees, symbol table nodes,
+local heaps, link and attribute messages) and fetches them level by level, each level's addresses all at once:
+
+1. the group's object header;
+2. its B-tree root(s), local heap header and the heap collections of its own string attributes;
+3. the symbol table nodes and the local heap's data;
+4. every member's object header (4 KiB each);
+5. their continuation blocks;
+6. the global heap collections of their string attributes.
+
+Fetched ranges go to a separate extent cache in the HTTP driver (`PrefetchExtents`), not the block cache: a 1 MiB
+block per 4 KiB header would fetch mostly unrelated bytes and evict data blocks. Ranges within 64 KiB share a
+request, and 4 × `anndata_http_concurrency` small requests are in flight. Everything here only prefetches: a
+structure the parser does not know (dense fractal-heap groups, say) is skipped, and HDF5 still reads and checks
+everything itself, now mostly from memory.
+
+Extents may overlap: ranges merged across a gap in one prefetch can span smaller extents of an earlier one, so a
+lookup considers every extent that starts within the largest extent's size before the offset, not just the last
+one starting before it. Eviction is least recently used, a hit or a prefetch that finds an extent counting as a
+use: with first-in-first-out eviction, a 130-column frame's later prefetches evicted member headers before HDF5
+read them, which then cost a round trip each.
+
+A synthetic CELLxGENE-like file (400k cells, 130 categorical obs columns written in shuffled order after X,
+191 MB), from a server with 90 ms latency and 30 MB/s per connection:
+
+| | main | now |
+|---|---|---|
+| `DESCRIBE` obs | 5.7 s | 1.7 s |
+| 2 obs columns (cell type, `is_primary_data`) | 9.1 s | 2.1 s |
+
+With the 16 MiB prefetch at open turned off (it misses an obs region at the end of the file), the bind's
+requests take 1.5 s: six levels of about 100 ms each, plus HEAD and superblock.
+
 ### Logging and statistics
 
 - **Requests are logged** as DuckDB `HTTP` log entries, shaped like httpfs's (method, URL without query

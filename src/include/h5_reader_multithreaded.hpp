@@ -294,6 +294,12 @@ private:
 	bool IsDatasetPresent(const std::string &group_name, const std::string &dataset_name);
 	std::vector<std::string> GetGroupMembers(const std::string &group_name);
 
+	// Fetches the object headers of the members of the groups at group_paths concurrently, level by level
+	// (h5_format.hpp; remote files only), so that discovering the columns of a dataframe, which looks up and opens
+	// each member in turn, does not wait a round trip per member
+	void PrefetchMemberHeaders(const std::vector<std::string> &group_paths);
+	bool is_remote = false;
+
 	// Check if a path is a compound dataset (older AnnData format)
 	bool IsCompoundDataset(const std::string &path);
 
@@ -309,6 +315,8 @@ private:
 	struct CategoricalCache {
 		std::vector<std::string> categories;
 		std::vector<bool> is_null;
+		// false if the group lacks codes or categories: the column reads as NULL
+		bool valid = true;
 	};
 
 	// Get cached categories for a categorical column (reads from HDF5 only once). The categories

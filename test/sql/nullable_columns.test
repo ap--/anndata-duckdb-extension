@@ -259,21 +259,23 @@ SELECT MIN(u8), MAX(u8) FROM anndata_scan_obs('test/data/test_nullable_plain.h5a
 # Test 7: a malformed group must not hide the columns after it or fail the scan
 # =============================================================================
 
-# test_malformed_group.h5ad: m_broken claims nullable-integer but has no values dataset
+# test_malformed_group.h5ad: m_broken claims nullable-integer but has no values dataset; c_broken claims
+# categorical but has no codes (a categorical column binds without looking, and reads as NULL)
 query II
 SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM anndata_scan_obs('test/data/test_malformed_group.h5ad'));
 ----
 obs_idx	BIGINT
 _index	VARCHAR
 a_ok	BIGINT
+c_broken	VARCHAR
 m_broken	VARCHAR
 zz_last	VARCHAR
 
-query IIII
-SELECT obs_idx, a_ok, m_broken, zz_last FROM anndata_scan_obs('test/data/test_malformed_group.h5ad') WHERE obs_idx < 2 ORDER BY obs_idx;
+query IIIII
+SELECT obs_idx, a_ok, c_broken, m_broken, zz_last FROM anndata_scan_obs('test/data/test_malformed_group.h5ad') WHERE obs_idx < 2 ORDER BY obs_idx;
 ----
-0	0	NULL	c0
-1	1	NULL	c1
+0	0	NULL	NULL	c0
+1	1	NULL	NULL	c1
 
 # =============================================================================
 # Test 8: integer promotion across three files keeps the widest type

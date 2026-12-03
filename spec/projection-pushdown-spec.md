@@ -157,7 +157,17 @@ void H5ReaderMultithreaded::ReadXMatrixColumns(
 | `anndata_scan_obsm` | obsm matrices | Medium |
 | `anndata_scan_varm` | varm matrices | Medium |
 
-Note: `anndata_scan_obs` and `anndata_scan_var` are typically narrow (few columns) so projection pushdown provides less benefit.
+| `anndata_scan_obs`, `anndata_scan_var`, `anndata_scan_raw_var` | obs/var DataFrames | High |
+
+`anndata_scan_obs` and `anndata_scan_var` were left out at first as "typically narrow". CELLxGENE obs frames have 23
+to 137 columns, though, and a query usually needs two or three of them (cell type, `is_primary_data`), so every scan
+read 10–50× more than it used. All three now share one scan (`DataFrameScan`) that reads only `column_ids`; a
+`count(*)` projects column 0 (`obs_idx`, or `_file_name` for a glob), which costs no read. A categorical column
+binds as VARCHAR from its `encoding-type` attribute alone; whether its codes and categories exist is checked when
+it is read, and a column without them reads as NULL.
+
+For remote files, binding a wide frame also used to cost a round trip or more per column; see
+[remote-file-access-spec.md](remote-file-access-spec.md#prefetching-hdf5-metadata).
 
 ## Performance Impact
 

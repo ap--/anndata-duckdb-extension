@@ -14,11 +14,14 @@
 #include <sstream>
 #include <iomanip>
 #include <ctime>
+#include <deque>
 #include <list>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <openssl/hmac.h>
@@ -834,14 +837,15 @@ public:
 
 	// Read bytes from the remote file
 	bool Read(void *buf, size_t offset, size_t size) {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		if (size == 0) {
 			return true;
 		}
 		stats_reads_++;
 		stats_bytes_read_ += size;
 
-		// Check block cache first
-		if (cache_.TryRead(buf, offset, size)) {
+		// Check block cache first, then the extents prefetched for scattered metadata
+		if (cache_.TryRead(buf, offset, size) || TryReadExtent(buf, offset, size)) {
 			stats_cache_hit_reads_++;
 			return true;
 		}
@@ -887,6 +891,7 @@ public:
 
 	// Prefetch initial bytes into cache
 	bool Prefetch(size_t size) {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		if (size == 0 || file_size_ == 0) {
 			return true;
 		}
@@ -902,8 +907,9 @@ public:
 	// reads HDF5 makes next are served from memory: one request per block, one after another, costs a round trip
 	// each, which is what bounds remote throughput. Consecutive blocks share a request, sized so that the blocks
 	// are spread over all `concurrency` connections. Failures are ignored here and reported by the Read() that then
-	// fetches the block itself. Like Read(), only called from HDF5 (open and read callbacks), which serializes them.
+	// fetches the block itself. Like Read(), only called under HDF5's lock (HDF5's callbacks, or PrefetchExtents()).
 	void PrefetchRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		std::vector<size_t> blocks;
 		size_t block_size = cache_.GetBlockSize();
 		for (const auto &range : ranges) {
@@ -924,30 +930,114 @@ public:
 		if (blocks.empty()) {
 			return;
 		}
+
+		// Runs of consecutive blocks, at most blocks_per_request long
+		size_t blocks_per_request = (blocks.size() + config_.concurrency - 1) / config_.concurrency;
+		std::vector<std::pair<uint64_t, uint64_t>> requests; // byte ranges
+		std::vector<size_t> first_blocks;
+		for (size_t i = 0; i < blocks.size();) {
+			size_t j = i + 1;
+			while (j < blocks.size() && blocks[j] == blocks[j - 1] + 1 && j - i < blocks_per_request) {
+				j++;
+			}
+			uint64_t offset = static_cast<uint64_t>(blocks[i]) * block_size;
+			uint64_t end = std::min<uint64_t>(offset + static_cast<uint64_t>(j - i) * block_size, file_size_);
+			requests.emplace_back(offset, end - offset);
+			first_blocks.push_back(blocks[i]);
+			i = j;
+		}
+		FetchConcurrently(requests, config_.concurrency, [&](size_t index, const std::vector<uint8_t> &data) {
+			size_t size = static_cast<size_t>(requests[index].second);
+			for (size_t begin = 0, block = first_blocks[index]; begin < size; begin += block_size, block++) {
+				size_t end = std::min(begin + block_size, size);
+				cache_.StoreBlock(block, std::vector<uint8_t>(data.data() + begin, data.data() + end));
+			}
+		});
+	}
+
+	// Fetches small scattered ranges, such as the object headers of a group's members, concurrently into the extent
+	// cache: a block for each would fetch (and evict) mostly unrelated bytes. Ranges closer than EXTENT_GAP share a
+	// request, and EXTENT_CONCURRENCY times as many requests as for blocks are in flight: they are small, and the
+	// number of round trips is what costs. Called by the reader, under HDF5's lock, before the HDF5 calls that read
+	// those ranges one by one.
+	static constexpr uint64_t EXTENT_GAP = uint64_t(64) * 1024;
+	static constexpr size_t EXTENT_CONCURRENCY = 4;
+	void PrefetchExtents(std::vector<std::pair<uint64_t, uint64_t>> ranges) {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		std::vector<std::pair<uint64_t, uint64_t>> needed;
+		for (auto &range : ranges) {
+			if (range.second == 0 || range.first >= file_size_) {
+				continue;
+			}
+			range.second = std::min<uint64_t>(range.second, file_size_ - range.first);
+			if (!IsCached(range.first, range.second)) {
+				needed.push_back(range);
+			}
+		}
+		std::sort(needed.begin(), needed.end());
+		std::vector<std::pair<uint64_t, uint64_t>> requests;
+		for (auto &range : needed) {
+			if (!requests.empty() && range.first <= requests.back().first + requests.back().second + EXTENT_GAP) {
+				uint64_t end = std::max(requests.back().first + requests.back().second, range.first + range.second);
+				requests.back().second = end - requests.back().first;
+			} else {
+				requests.push_back(range);
+			}
+		}
+		FetchConcurrently(requests, config_.concurrency * EXTENT_CONCURRENCY,
+		                  [&](size_t index, const std::vector<uint8_t> &data) {
+			                  StoreExtent(requests[index].first,
+			                              std::vector<uint8_t>(data.data(), data.data() + requests[index].second));
+		                  });
+	}
+
+	void GetStats(RemoteFileStats &stats) const {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		stats.url = url_;
+		stats.file_size = file_size_;
+		stats.block_size = cache_.GetBlockSize();
+		stats.cache_size = cache_.GetBlockSize() * cache_.GetMaxBlocks();
+		stats.cached_bytes = cache_.GetCachedBytes() + extent_bytes_;
+		stats.reads = stats_reads_;
+		stats.cache_hit_reads = stats_cache_hit_reads_;
+		stats.bytes_read = stats_bytes_read_;
+		stats.requests = stats_requests_;
+		stats.bytes_fetched = stats_bytes_fetched_;
+		stats.retries = stats_retries_;
+		stats.failed_reads = stats_failed_reads_;
+		stats.latency_seconds = latency_seconds_;
+		stats.throughput = throughput_;
+		stats.max_readahead = MaxReadaheadBlocks() * cache_.GetBlockSize();
+	}
+
+private:
+	// Counters for anndata_remote_stats(); updated under HDF5's lock, read by any thread
+	std::atomic<uint64_t> stats_reads_ {0};
+	std::atomic<uint64_t> stats_cache_hit_reads_ {0};
+	std::atomic<uint64_t> stats_bytes_read_ {0};
+	std::atomic<uint64_t> stats_requests_ {0};
+	std::atomic<uint64_t> stats_bytes_fetched_ {0};
+	std::atomic<uint64_t> stats_retries_ {0};
+	std::atomic<uint64_t> stats_failed_reads_ {0};
+
+	// Fetches the byte ranges `requests` (offset, size, within the file) with up to `concurrency` requests in flight
+	// (curl multi, connections reused) and calls arrived(index, data) for each that came back whole. Failures are
+	// only logged and counted: the Read() that then needs the bytes fetches them itself, with retries.
+	template <class ARRIVED>
+	void FetchConcurrently(const std::vector<std::pair<uint64_t, uint64_t>> &requests, size_t max_in_flight,
+	                       ARRIVED &&arrived) {
+		if (requests.empty()) {
+			return;
+		}
 		if (!multi_) {
 			multi_ = curl_multi_init();
 			if (!multi_) {
 				return;
 			}
 		}
-
-		// Runs of consecutive blocks, at most blocks_per_request long
-		size_t blocks_per_request = (blocks.size() + config_.concurrency - 1) / config_.concurrency;
-		std::vector<std::pair<size_t, size_t>> requests; // (first block, block count)
-		for (size_t i = 0; i < blocks.size();) {
-			size_t j = i + 1;
-			while (j < blocks.size() && blocks[j] == blocks[j - 1] + 1 && j - i < blocks_per_request) {
-				j++;
-			}
-			requests.emplace_back(blocks[i], j - i);
-			i = j;
-		}
-
 		struct Transfer {
 			CURL *easy = nullptr;
-			size_t first_block = 0;
-			size_t n_blocks = 0;
-			size_t expected = 0;
+			size_t index = 0;
 			std::vector<uint8_t> data;
 			struct curl_slist *headers = nullptr;
 			std::string range;
@@ -957,14 +1047,10 @@ public:
 		size_t active = 0;
 		auto start_next = [&]() {
 			auto transfer = std::make_unique<Transfer>();
-			transfer->first_block = requests[next].first;
-			transfer->n_blocks = requests[next].second;
-			next++;
-			uint64_t offset = static_cast<uint64_t>(transfer->first_block) * block_size;
-			uint64_t end =
-			    std::min<uint64_t>(offset + static_cast<uint64_t>(transfer->n_blocks) * block_size, file_size_);
-			transfer->expected = static_cast<size_t>(end - offset);
-			transfer->data.reserve(transfer->expected);
+			transfer->index = next++;
+			uint64_t offset = requests[transfer->index].first;
+			uint64_t last = offset + requests[transfer->index].second - 1;
+			transfer->data.reserve(static_cast<size_t>(requests[transfer->index].second));
 			transfer->easy = curl_easy_init();
 			if (!transfer->easy) {
 				return;
@@ -980,7 +1066,6 @@ public:
 			curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, WriteCallback);
 			curl_easy_setopt(easy, CURLOPT_WRITEDATA, &transfer->data);
 			curl_easy_setopt(easy, CURLOPT_PRIVATE, transfer.get());
-			uint64_t last = end - 1;
 			if (config_.s3_access_key[0] != '\0') {
 				transfer->headers =
 				    CreateS3AuthHeaders(url_, "bytes=" + std::to_string(offset) + "-" + std::to_string(last));
@@ -1004,7 +1089,7 @@ public:
 			active--;
 		};
 
-		while (next < requests.size() && active < config_.concurrency) {
+		while (next < requests.size() && active < max_in_flight) {
 			start_next();
 		}
 		while (active > 0) {
@@ -1021,20 +1106,14 @@ public:
 				curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &transfer);
 				long http_code = 0;
 				curl_easy_getinfo(message->easy_handle, CURLINFO_RESPONSE_CODE, &http_code);
-				LogRequest(message->easy_handle, url_, static_cast<uint64_t>(transfer->first_block) * block_size,
-				           transfer->expected, message->data.result, http_code);
+				auto &request = requests[transfer->index];
+				LogRequest(message->easy_handle, url_, request.first, request.second, message->data.result, http_code);
 				stats_requests_++;
 				stats_bytes_fetched_ += transfer->data.size();
 				// Only a partial-content answer is the requested range (a 200 would be the file from byte 0)
-				if (message->data.result == CURLE_OK && http_code == 206 &&
-				    transfer->data.size() >= transfer->expected) {
-					RecordTransfer(message->easy_handle, transfer->expected);
-					for (size_t i = 0; i < transfer->n_blocks; i++) {
-						size_t begin = i * block_size;
-						size_t end = std::min(begin + block_size, transfer->expected);
-						const uint8_t *data = transfer->data.data();
-						cache_.StoreBlock(transfer->first_block + i, std::vector<uint8_t>(data + begin, data + end));
-					}
+				if (message->data.result == CURLE_OK && http_code == 206 && transfer->data.size() >= request.second) {
+					RecordTransfer(message->easy_handle, static_cast<size_t>(request.second));
+					arrived(transfer->index, transfer->data);
 				}
 				finish(*transfer);
 				if (next < requests.size()) {
@@ -1052,33 +1131,88 @@ public:
 		}
 	}
 
-	void GetStats(RemoteFileStats &stats) const {
-		stats.url = url_;
-		stats.file_size = file_size_;
-		stats.block_size = cache_.GetBlockSize();
-		stats.cache_size = cache_.GetBlockSize() * cache_.GetMaxBlocks();
-		stats.cached_bytes = cache_.GetCachedBytes();
-		stats.reads = stats_reads_;
-		stats.cache_hit_reads = stats_cache_hit_reads_;
-		stats.bytes_read = stats_bytes_read_;
-		stats.requests = stats_requests_;
-		stats.bytes_fetched = stats_bytes_fetched_;
-		stats.retries = stats_retries_;
-		stats.failed_reads = stats_failed_reads_;
-		stats.latency_seconds = latency_seconds_;
-		stats.throughput = throughput_;
-		stats.max_readahead = MaxReadaheadBlocks() * cache_.GetBlockSize();
+	// Extent cache: ranges fetched by PrefetchExtents(), by start offset, evicted least recently used first beyond
+	// ExtentBudget(). A read that an extent serves, or a prefetch that finds one already there, counts as a use: a
+	// wide frame's prefetches would otherwise evict the headers fetched for it before HDF5 reads them.
+	struct Extent {
+		std::vector<uint8_t> data;
+		std::list<uint64_t>::iterator order;
+	};
+	std::map<uint64_t, Extent> extents_;
+	mutable std::list<uint64_t> extent_order_;
+	// The size of the largest extent stored so far, which bounds how far before an offset FindExtent looks
+	uint64_t max_extent_size_ = 0;
+	std::atomic<uint64_t> extent_bytes_ {0};
+
+	size_t ExtentBudget() const {
+		return std::max<size_t>(size_t(4) * 1024 * 1024, config_.cache_size / 4);
 	}
 
-private:
-	// Counters for anndata_remote_stats(); updated under HDF5's lock, read by any thread
-	std::atomic<uint64_t> stats_reads_ {0};
-	std::atomic<uint64_t> stats_cache_hit_reads_ {0};
-	std::atomic<uint64_t> stats_bytes_read_ {0};
-	std::atomic<uint64_t> stats_requests_ {0};
-	std::atomic<uint64_t> stats_bytes_fetched_ {0};
-	std::atomic<uint64_t> stats_retries_ {0};
-	std::atomic<uint64_t> stats_failed_reads_ {0};
+	void StoreExtent(uint64_t offset, std::vector<uint8_t> data) {
+		max_extent_size_ = std::max<uint64_t>(max_extent_size_, data.size());
+		auto existing = extents_.find(offset);
+		if (existing != extents_.end()) {
+			extent_bytes_ -= existing->second.data.size();
+			existing->second.data = std::move(data);
+			extent_bytes_ += existing->second.data.size();
+			extent_order_.splice(extent_order_.end(), extent_order_, existing->second.order);
+		} else {
+			extent_bytes_ += data.size();
+			extent_order_.push_back(offset);
+			extents_.emplace(offset, Extent {std::move(data), std::prev(extent_order_.end())});
+		}
+		while (extent_bytes_ > ExtentBudget() && extent_order_.size() > 1) {
+			auto evict = extents_.find(extent_order_.front());
+			extent_order_.pop_front();
+			if (evict != extents_.end()) {
+				extent_bytes_ -= evict->second.data.size();
+				extents_.erase(evict);
+			}
+		}
+	}
+
+	// The extent that holds all of [offset, offset + size), or nullptr; marks it used. Extents may overlap (ranges
+	// merged across a gap in one prefetch span smaller ones from an earlier one), so every extent starting at most
+	// the largest extent's size before offset is a candidate, not just the last one starting before it.
+	const std::vector<uint8_t> *FindExtent(uint64_t offset, size_t size, uint64_t &extent_offset) const {
+		auto it = extents_.upper_bound(offset);
+		while (it != extents_.begin()) {
+			--it;
+			if (it->first + max_extent_size_ < offset) {
+				break;
+			}
+			if (it->first + it->second.data.size() >= offset + size) {
+				extent_order_.splice(extent_order_.end(), extent_order_, it->second.order);
+				extent_offset = it->first;
+				return &it->second.data;
+			}
+		}
+		return nullptr;
+	}
+
+	bool TryReadExtent(void *buf, uint64_t offset, size_t size) const {
+		uint64_t extent_offset = 0;
+		auto extent = FindExtent(offset, size, extent_offset);
+		if (!extent) {
+			return false;
+		}
+		memcpy(buf, extent->data() + (offset - extent_offset), size);
+		return true;
+	}
+
+	bool IsCached(uint64_t offset, uint64_t size) const {
+		uint64_t extent_offset = 0;
+		if (FindExtent(offset, static_cast<size_t>(size), extent_offset)) {
+			return true;
+		}
+		size_t block_size = cache_.GetBlockSize();
+		for (uint64_t block = offset / block_size; block <= (offset + size - 1) / block_size; block++) {
+			if (!cache_.HasBlock(static_cast<size_t>(block))) {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	// Sequential read-ahead. HDF5 reads a large dataset (and the chunk index B-tree interleaved with it) as a
 	// series of small reads at increasing offsets; fetched one 1MB block per round trip, that runs at
@@ -1532,6 +1666,9 @@ private:
 		return headers;
 	}
 
+	// HDF5 calls the driver under its own lock, but the reader also prefetches and reads through it directly
+	// (PrefetchExtents, ReadRemoteRange) while other threads are inside HDF5 calls: every entry point takes this
+	mutable std::recursive_mutex mutex_;
 	CURL *curl_;
 	char error_buffer_[CURL_ERROR_SIZE];
 	// Kept across PrefetchRanges() calls so its connections are reused
@@ -1865,13 +2002,14 @@ herr_t H5Pget_fapl_http(hid_t fapl_id, H5FD_http_fapl_t *config) {
 	return 0;
 }
 
-bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats) {
+// The HttpClient behind `file`, or nullptr if another driver reads it
+static HttpClient *GetHttpClient(hid_t file) {
 	if (H5FD_HTTP_g == H5I_INVALID_HID) {
-		return false;
+		return nullptr;
 	}
 	hid_t fapl = H5Fget_access_plist(file);
 	if (fapl < 0) {
-		return false;
+		return nullptr;
 	}
 	bool is_http = H5Pget_driver(fapl) == H5FD_HTTP_g;
 	void *handle = nullptr;
@@ -1879,11 +2017,35 @@ bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats) {
 		handle = nullptr;
 	}
 	H5Pclose(fapl);
-	if (!handle) {
+	return static_cast<HttpClient *>(handle);
+}
+
+bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats) {
+	auto client = GetHttpClient(file);
+	if (!client) {
 		return false;
 	}
-	static_cast<const HttpClient *>(handle)->GetStats(stats);
+	client->GetStats(stats);
 	return true;
+}
+
+bool PrefetchRemoteExtents(hid_t file, const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
+	auto client = GetHttpClient(file);
+	if (!client) {
+		return false;
+	}
+	if (!ranges.empty()) {
+		client->PrefetchExtents(ranges);
+	}
+	return true;
+}
+
+bool ReadRemoteRange(hid_t file, uint64_t offset, size_t size, void *buf) {
+	auto client = GetHttpClient(file);
+	if (!client || offset + size > client->GetFileSize()) {
+		return false;
+	}
+	return client->Read(buf, static_cast<size_t>(offset), size);
 }
 
 hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {

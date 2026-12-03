@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **`anndata_scan_obs`, `anndata_scan_var` and `anndata_scan_raw_var` read only the columns a query uses**
+  (projection pushdown). They read every column for every vector before; CELLxGENE obs frames have 23 to 137
+  columns, and a query typically needs two.
+  - Binding a wide frame of a remote file no longer costs a round trip per column: the group's structures and
+    every column's object header and string attributes are fetched level by level, each level concurrently
+    (`h5_format.cpp`). A categorical column binds from its `encoding-type` alone; one without codes or
+    categories reads as NULL.
+  - The HTTP driver's extent cache, which holds those prefetched ranges, finds a range inside an extent that a
+    later, smaller one overlaps, and evicts least recently used first, so that a wide frame's later prefetches
+    don't evict the headers fetched for it before HDF5 reads them.
+  - 400k cells × 130 columns at 90 ms latency: `DESCRIBE` 5.7 s → 1.7 s, a 2-column scan 9.1 s → 2.1 s.
 - **Remote I/O is configurable, and read-ahead adapts to the link** (`anndata_http_*` settings). The block size
   (1 MiB), cache size (64 MiB per file), prefetch on open (16 MiB), request concurrency (8), read-ahead streams
   (4) and the read-ahead window cap were compile-time constants.

@@ -319,12 +319,35 @@ unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFu
 	return std::move(bind_data);
 }
 
-void AnndataScanner::ObsScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = (AnndataBindData &)*data.bind_data;
-	auto &gstate = (AnndataGlobalState &)*data.global_state;
+// Reads one column of a dataframe (obs, var or raw/var) of the current file
+using ReadDataFrameColumnFn = void (H5ReaderMultithreaded::*)(const std::string &column_name, Vector &result,
+                                                              idx_t offset, idx_t count);
+
+// The scan of obs, var and raw/var: reads the projected columns only (column_ids), STANDARD_VECTOR_SIZE rows at a
+// time, file after file for a glob
+static void DataFrameScan(ClientContext &context, TableFunctionInput &data, DataChunk &output,
+                          ReadDataFrameColumnFn read_column) {
+	auto &bind_data = data.bind_data->Cast<AnndataBindData>();
+	auto &gstate = data.global_state->Cast<AnndataGlobalState>();
+	// Without projection pushdown (column_ids empty) every column is output
+	idx_t n_output = gstate.column_ids.empty() ? bind_data.column_count : gstate.column_ids.size();
+	auto column_at = [&](idx_t output_idx) -> column_t {
+		return gstate.column_ids.empty() ? output_idx : gstate.column_ids[output_idx];
+	};
+	// A virtual column holds the row number (none is declared, so this is defensive)
+	auto fill_row_numbers = [&](Vector &vec, idx_t offset, idx_t count) {
+		if (vec.GetType().id() != LogicalTypeId::BIGINT) {
+			vec.SetVectorType(VectorType::CONSTANT_VECTOR);
+			ConstantVector::SetNull(vec, true);
+			return;
+		}
+		auto values = compat::FlatVectorGetData<int64_t>(vec);
+		for (idx_t i = 0; i < count; i++) {
+			values[i] = static_cast<int64_t>(offset + i);
+		}
+	};
 
 	if (!bind_data.is_multi_file) {
-		// Single file mode - original logic
 		if (!gstate.h5_reader) {
 			gstate.h5_reader = CreateH5Reader(context, bind_data.file_path);
 		}
@@ -334,9 +357,14 @@ void AnndataScanner::ObsScan(ClientContext &context, TableFunctionInput &data, D
 			return;
 		}
 
-		for (idx_t col = 0; col < bind_data.column_count; col++) {
-			auto &vec = output.data[col];
-			gstate.h5_reader->ReadObsColumn(bind_data.original_names[col], vec, gstate.current_row, count);
+		for (idx_t out = 0; out < n_output; out++) {
+			auto col = column_at(out);
+			auto &vec = output.data[out];
+			if (IsVirtualColumn(col)) {
+				fill_row_numbers(vec, gstate.current_row, count);
+				continue;
+			}
+			((*gstate.h5_reader).*read_column)(bind_data.original_names[col], vec, gstate.current_row, count);
 		}
 
 		gstate.current_row += count;
@@ -371,25 +399,29 @@ void AnndataScanner::ObsScan(ClientContext &context, TableFunctionInput &data, D
 
 	idx_t rows_to_read = MinValue<idx_t>(STANDARD_VECTOR_SIZE, rows_remaining_in_file);
 
-	// Read _file_name column (column 0 in multi-file mode)
-	auto &file_name_vec = output.data[0];
-	for (idx_t i = 0; i < rows_to_read; i++) {
-		compat::FlatVectorGetData<string_t>(file_name_vec)[i] =
-		    StringVector::AddString(file_name_vec, gstate.current_file_name);
-	}
-
-	// Read data columns with mapping
-	for (idx_t col = 0; col < bind_data.harmonized_schema.columns.size(); col++) {
-		idx_t output_col = col + 1; // +1 for _file_name
-		auto &vec = output.data[output_col];
-
-		int file_col_idx = gstate.current_column_mapping[col];
-		if (file_col_idx >= 0) {
-			// Column exists in this file - use per-file original name
-			gstate.h5_reader->ReadObsColumn(gstate.current_original_names[col], vec, gstate.current_row_in_file,
-			                                rows_to_read);
+	for (idx_t out = 0; out < n_output; out++) {
+		auto col = column_at(out);
+		auto &vec = output.data[out];
+		if (IsVirtualColumn(col)) {
+			fill_row_numbers(vec, gstate.current_row, rows_to_read);
+			continue;
+		}
+		if (col == 0) {
+			// _file_name
+			auto name = StringVector::AddString(vec, gstate.current_file_name);
+			auto names = compat::FlatVectorGetData<string_t>(vec);
+			for (idx_t i = 0; i < rows_to_read; i++) {
+				names[i] = name;
+			}
+			continue;
+		}
+		// Harmonized column col - 1 of the schema, mapped to this file's column
+		idx_t schema_col = col - 1;
+		if (gstate.current_column_mapping[schema_col] >= 0) {
+			((*gstate.h5_reader).*read_column)(gstate.current_original_names[schema_col], vec,
+			                                   gstate.current_row_in_file, rows_to_read);
 		} else {
-			// Column doesn't exist - fill with NULL (union mode)
+			// Column doesn't exist in this file - NULL (union mode)
 			auto &validity = compat::FlatVectorValidity(vec);
 			for (idx_t i = 0; i < rows_to_read; i++) {
 				validity.SetInvalid(i);
@@ -400,6 +432,10 @@ void AnndataScanner::ObsScan(ClientContext &context, TableFunctionInput &data, D
 	gstate.current_row_in_file += rows_to_read;
 	gstate.current_row += rows_to_read;
 	compat::SetChunkCardinality(output, rows_to_read);
+}
+
+void AnndataScanner::ObsScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	DataFrameScan(context, data, output, &H5ReaderMultithreaded::ReadObsColumn);
 }
 
 // Table function implementations for .var table
@@ -482,86 +518,7 @@ unique_ptr<FunctionData> AnndataScanner::VarBind(ClientContext &context, TableFu
 }
 
 void AnndataScanner::VarScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = (AnndataBindData &)*data.bind_data;
-	auto &gstate = (AnndataGlobalState &)*data.global_state;
-
-	if (!bind_data.is_multi_file) {
-		// Single file mode - original logic
-		if (!gstate.h5_reader) {
-			gstate.h5_reader = CreateH5Reader(context, bind_data.file_path);
-		}
-
-		idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.row_count - gstate.current_row);
-		if (count == 0) {
-			return;
-		}
-
-		for (idx_t col = 0; col < bind_data.column_count; col++) {
-			auto &vec = output.data[col];
-			gstate.h5_reader->ReadVarColumn(bind_data.original_names[col], vec, gstate.current_row, count);
-		}
-
-		gstate.current_row += count;
-		compat::SetChunkCardinality(output, count);
-		return;
-	}
-
-	// Multi-file mode
-	if (!gstate.h5_reader) {
-		gstate.OpenCurrentFile(context, bind_data);
-	}
-
-	// Check if we've exhausted all files
-	if (gstate.current_file_idx >= bind_data.file_paths.size()) {
-		compat::SetChunkCardinality(output, 0);
-		return;
-	}
-
-	// Get rows remaining in current file
-	idx_t file_row_count = bind_data.harmonized_schema.file_row_counts[gstate.current_file_idx];
-	idx_t rows_remaining_in_file = file_row_count - gstate.current_row_in_file;
-
-	// If current file is exhausted, move to next
-	while (rows_remaining_in_file == 0) {
-		if (!gstate.AdvanceToNextFile(context, bind_data)) {
-			compat::SetChunkCardinality(output, 0);
-			return;
-		}
-		file_row_count = bind_data.harmonized_schema.file_row_counts[gstate.current_file_idx];
-		rows_remaining_in_file = file_row_count - gstate.current_row_in_file;
-	}
-
-	idx_t rows_to_read = MinValue<idx_t>(STANDARD_VECTOR_SIZE, rows_remaining_in_file);
-
-	// Read _file_name column (column 0)
-	auto &file_name_vec = output.data[0];
-	for (idx_t i = 0; i < rows_to_read; i++) {
-		compat::FlatVectorGetData<string_t>(file_name_vec)[i] =
-		    StringVector::AddString(file_name_vec, gstate.current_file_name);
-	}
-
-	// Read data columns with mapping
-	for (idx_t col = 0; col < bind_data.harmonized_schema.columns.size(); col++) {
-		idx_t output_col = col + 1; // +1 for _file_name
-		auto &vec = output.data[output_col];
-
-		int file_col_idx = gstate.current_column_mapping[col];
-		if (file_col_idx >= 0) {
-			// Column exists in this file - use per-file original name
-			gstate.h5_reader->ReadVarColumn(gstate.current_original_names[col], vec, gstate.current_row_in_file,
-			                                rows_to_read);
-		} else {
-			// Column doesn't exist - fill with NULL (union mode)
-			auto &validity = compat::FlatVectorValidity(vec);
-			for (idx_t i = 0; i < rows_to_read; i++) {
-				validity.SetInvalid(i);
-			}
-		}
-	}
-
-	gstate.current_row_in_file += rows_to_read;
-	gstate.current_row += rows_to_read;
-	compat::SetChunkCardinality(output, rows_to_read);
+	DataFrameScan(context, data, output, &H5ReaderMultithreaded::ReadVarColumn);
 }
 
 // Global state initialization
@@ -1803,25 +1760,7 @@ unique_ptr<FunctionData> AnndataScanner::RawVarBind(ClientContext &context, Tabl
 }
 
 void AnndataScanner::RawVarScan(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &bind_data = data.bind_data->Cast<AnndataBindData>();
-	auto &gstate = data.global_state->Cast<AnndataGlobalState>();
-
-	if (!gstate.h5_reader) {
-		gstate.h5_reader = CreateH5Reader(context, bind_data.file_path);
-	}
-
-	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.row_count - gstate.current_row);
-	if (count == 0) {
-		return;
-	}
-
-	for (idx_t col = 0; col < bind_data.column_count; col++) {
-		auto &vec = output.data[col];
-		gstate.h5_reader->ReadRawVarColumn(bind_data.original_names[col], vec, gstate.current_row, count);
-	}
-
-	gstate.current_row += count;
-	compat::SetChunkCardinality(output, count);
+	DataFrameScan(context, data, output, &H5ReaderMultithreaded::ReadRawVarColumn);
 }
 
 unique_ptr<FunctionData> AnndataScanner::RawVarmBind(ClientContext &context, TableFunctionBindInput &input,
@@ -2942,8 +2881,9 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 	{
 		DocumentedTableFunction docs({"anndata", "metadata"});
 		TableFunction obs_func("anndata_scan_obs", {LogicalType::VARCHAR}, AnndataScanner::ObsScan,
-		                       AnndataScanner::ObsBind, AnndataInitGlobal, AnndataInitLocal);
+		                       AnndataScanner::ObsBind, AnndataInitGlobalWithProjection, AnndataInitLocal);
 		obs_func.name = "anndata_scan_obs";
+		obs_func.projection_pushdown = true;
 		AddSchemaModeParameter(obs_func);
 		docs.Add(obs_func, {"path"},
 		         "Scan the obs (per-cell metadata) DataFrame of one or more .h5ad files, one row per cell: obs_idx "
@@ -2959,8 +2899,9 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 	{
 		DocumentedTableFunction docs({"anndata", "metadata"});
 		TableFunction var_func("anndata_scan_var", {LogicalType::VARCHAR}, AnndataScanner::VarScan,
-		                       AnndataScanner::VarBind, AnndataInitGlobal, AnndataInitLocal);
+		                       AnndataScanner::VarBind, AnndataInitGlobalWithProjection, AnndataInitLocal);
 		var_func.name = "anndata_scan_var";
+		var_func.projection_pushdown = true;
 		AddSchemaModeParameter(var_func);
 		docs.Add(var_func, {"path"},
 		         "Scan the var (per-gene metadata) DataFrame of one or more .h5ad files, one row per gene: var_idx "
@@ -3235,8 +3176,9 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 	{
 		DocumentedTableFunction docs({"anndata", "metadata"});
 		TableFunction raw_var_func("anndata_scan_raw_var", {LogicalType::VARCHAR}, AnndataScanner::RawVarScan,
-		                           AnndataScanner::RawVarBind, AnndataInitGlobal, AnndataInitLocal);
+		                           AnndataScanner::RawVarBind, AnndataInitGlobalWithProjection, AnndataInitLocal);
 		raw_var_func.name = "anndata_scan_raw_var";
+		raw_var_func.projection_pushdown = true;
 		docs.Add(raw_var_func, {"path"},
 		         "Scan the var DataFrame of the raw slot (raw/var), one row per raw gene: var_idx (0-based position) "
 		         "followed by the raw/var columns. Reads a single file, not a glob, and fails if the file has no raw "

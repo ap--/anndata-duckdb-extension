@@ -163,6 +163,15 @@ struct RemoteFileStats {
 // Counters of `file` if the HTTP driver reads it; false otherwise. Call with HDF5's lock held.
 bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats);
 
+// Fetches the (offset, size) ranges of `file` concurrently into its extent cache, if the HTTP driver reads it, so
+// that the HDF5 calls that then read them one at a time don't each wait a round trip. false if another driver
+// reads `file`. Call with HDF5's lock held.
+bool PrefetchRemoteExtents(hid_t file, const std::vector<std::pair<uint64_t, uint64_t>> &ranges);
+
+// Reads bytes of `file` through the HTTP driver's caches (fetching what they lack); false if another driver reads
+// it or the read failed. Call with HDF5's lock held.
+bool ReadRemoteRange(hid_t file, uint64_t offset, size_t size, void *buf);
+
 // Takes (and forgets) the read failure the driver recorded on this thread; false if there is none
 bool TakeLastReadFailure(RemoteReadFailure &failure);
 
