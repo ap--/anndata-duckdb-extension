@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 #include "h5_handles.hpp"
 #include "h5_file_cache.hpp"
+#include "anndata_logging.hpp"
 #include <hdf5.h>
 #include <string>
 #include <vector>
@@ -253,6 +254,18 @@ public:
 	void ReadDenseRows(const MatrixLayout &layout, idx_t row_lo, idx_t row_hi, std::vector<data_t> &values);
 
 private:
+	// HDF5's lock (H5GlobalLock) and, for as long as it is held, this reader's context as the destination of the
+	// log entries of the remote requests HDF5 makes
+	struct LockScope {
+		std::unique_lock<std::recursive_mutex> lock;
+		RemoteLogScope log;
+	};
+	LockScope Lock() const {
+		return LockScope {H5GlobalLock::Acquire(), RemoteLogScope(log_context)};
+	}
+	// The connection this reader was opened for (logging only); readers live in its queries' state
+	ClientContext *log_context = nullptr;
+
 	// Helper to set value in vector based on type
 	static void SetTypedValue(Vector &vec, idx_t row, double value);
 

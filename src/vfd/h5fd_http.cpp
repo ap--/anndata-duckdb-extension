@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <atomic>
 #include <thread>
 #include <unordered_map>
 #include <openssl/hmac.h>
@@ -216,6 +217,45 @@ static void ApplyTimeouts(CURL *curl, const H5FD_http_fapl_t &config) {
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, static_cast<long>(config.timeout_seconds));
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>(config.timeout_seconds));
+}
+
+//===--------------------------------------------------------------------===//
+// Request logging
+//===--------------------------------------------------------------------===//
+
+static std::atomic<remote_request_logger_t> &RequestLogger() {
+	static std::atomic<remote_request_logger_t> logger {nullptr};
+	return logger;
+}
+
+void SetRemoteRequestLogger(remote_request_logger_t logger) {
+	RequestLogger() = logger;
+}
+
+// Reports a finished request (successful or not) to the logger, if one is installed. size 0 is a HEAD.
+static void LogRequest(CURL *easy, const std::string &url, uint64_t offset, uint64_t size, CURLcode code,
+                       long http_code) {
+	auto logger = RequestLogger().load();
+	if (!logger) {
+		return;
+	}
+	RemoteRequestInfo info;
+	info.method = size == 0 ? "HEAD" : "GET";
+	info.url = url;
+	info.offset = offset;
+	info.size = size;
+	info.http_code = code == CURLE_OK ? http_code : 0;
+	if (code != CURLE_OK) {
+		info.error = curl_easy_strerror(code);
+	}
+	curl_off_t total_us = 0;
+	curl_easy_getinfo(easy, CURLINFO_TOTAL_TIME_T, &total_us);
+	info.duration_us = static_cast<int64_t>(total_us);
+	auto now_us =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	info.start_epoch_us = static_cast<int64_t>(now_us) - info.duration_us;
+	logger(info);
 }
 
 //===--------------------------------------------------------------------===//
@@ -510,15 +550,24 @@ public:
 
 	// Store a block in the cache
 	void StoreBlock(size_t block_num, std::vector<uint8_t> data) {
+		auto existing = blocks_.find(block_num);
+		if (existing != blocks_.end()) {
+			cached_bytes_ -= existing->second.size();
+			lru_list_.erase(lru_map_[block_num]);
+			lru_map_.erase(block_num);
+			blocks_.erase(existing);
+		}
 		// Evict if at capacity
 		while (lru_list_.size() >= max_blocks_ && !lru_list_.empty()) {
 			size_t evict_block = lru_list_.back();
 			lru_list_.pop_back();
 			lru_map_.erase(evict_block);
+			cached_bytes_ -= blocks_[evict_block].size();
 			blocks_.erase(evict_block);
 		}
 
 		// Store the block
+		cached_bytes_ += data.size();
 		blocks_[block_num] = std::move(data);
 		lru_list_.push_front(block_num);
 		lru_map_[block_num] = lru_list_.begin();
@@ -563,7 +612,12 @@ public:
 		return misses_;
 	}
 
+	uint64_t GetCachedBytes() const {
+		return cached_bytes_;
+	}
+
 	void Clear() {
+		cached_bytes_ = 0;
 		blocks_.clear();
 		lru_list_.clear();
 		lru_map_.clear();
@@ -585,6 +639,7 @@ private:
 	size_t max_blocks_;
 	size_t hits_;
 	size_t misses_;
+	std::atomic<uint64_t> cached_bytes_ {0};
 
 	// Block storage: block_number -> data
 	std::unordered_map<size_t, std::vector<uint8_t>> blocks_;
@@ -660,6 +715,7 @@ public:
 			if (res == CURLE_OK) {
 				curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &status);
 			}
+			LogRequest(curl_, url_, 0, 0, res, status);
 			if (attempt >= config_.retries || !IsRetryable(res, status)) {
 				break;
 			}
@@ -781,9 +837,12 @@ public:
 		if (size == 0) {
 			return true;
 		}
+		stats_reads_++;
+		stats_bytes_read_ += size;
 
 		// Check block cache first
 		if (cache_.TryRead(buf, offset, size)) {
+			stats_cache_hit_reads_++;
 			return true;
 		}
 
@@ -962,6 +1021,10 @@ public:
 				curl_easy_getinfo(message->easy_handle, CURLINFO_PRIVATE, &transfer);
 				long http_code = 0;
 				curl_easy_getinfo(message->easy_handle, CURLINFO_RESPONSE_CODE, &http_code);
+				LogRequest(message->easy_handle, url_, static_cast<uint64_t>(transfer->first_block) * block_size,
+				           transfer->expected, message->data.result, http_code);
+				stats_requests_++;
+				stats_bytes_fetched_ += transfer->data.size();
 				// Only a partial-content answer is the requested range (a 200 would be the file from byte 0)
 				if (message->data.result == CURLE_OK && http_code == 206 &&
 				    transfer->data.size() >= transfer->expected) {
@@ -989,7 +1052,34 @@ public:
 		}
 	}
 
+	void GetStats(RemoteFileStats &stats) const {
+		stats.url = url_;
+		stats.file_size = file_size_;
+		stats.block_size = cache_.GetBlockSize();
+		stats.cache_size = cache_.GetBlockSize() * cache_.GetMaxBlocks();
+		stats.cached_bytes = cache_.GetCachedBytes();
+		stats.reads = stats_reads_;
+		stats.cache_hit_reads = stats_cache_hit_reads_;
+		stats.bytes_read = stats_bytes_read_;
+		stats.requests = stats_requests_;
+		stats.bytes_fetched = stats_bytes_fetched_;
+		stats.retries = stats_retries_;
+		stats.failed_reads = stats_failed_reads_;
+		stats.latency_seconds = latency_seconds_;
+		stats.throughput = throughput_;
+		stats.max_readahead = MaxReadaheadBlocks() * cache_.GetBlockSize();
+	}
+
 private:
+	// Counters for anndata_remote_stats(); updated under HDF5's lock, read by any thread
+	std::atomic<uint64_t> stats_reads_ {0};
+	std::atomic<uint64_t> stats_cache_hit_reads_ {0};
+	std::atomic<uint64_t> stats_bytes_read_ {0};
+	std::atomic<uint64_t> stats_requests_ {0};
+	std::atomic<uint64_t> stats_bytes_fetched_ {0};
+	std::atomic<uint64_t> stats_retries_ {0};
+	std::atomic<uint64_t> stats_failed_reads_ {0};
+
 	// Sequential read-ahead. HDF5 reads a large dataset (and the chunk index B-tree interleaved with it) as a
 	// series of small reads at increasing offsets; fetched one 1MB block per round trip, that runs at
 	// block size / latency. A miss that continues one of the recent miss streams doubles that stream's window,
@@ -1012,8 +1102,10 @@ private:
 			return std::min(cap, std::max<size_t>(1, config_.max_readahead / block_size));
 		}
 		double bytes = static_cast<double>(MIN_READAHEAD_BYTES);
-		if (latency_seconds_ > 0 && throughput_ > 0) {
-			bytes = std::max(bytes, 2.0 * latency_seconds_ * throughput_ * static_cast<double>(config_.concurrency));
+		double latency = latency_seconds_;
+		double throughput = throughput_;
+		if (latency > 0 && throughput > 0) {
+			bytes = std::max(bytes, 2.0 * latency * throughput * static_cast<double>(config_.concurrency));
 		}
 		auto blocks = static_cast<size_t>(std::ceil(bytes / static_cast<double>(block_size)));
 		return std::min(cap, std::max<size_t>(1, blocks));
@@ -1063,8 +1155,8 @@ private:
 
 	// Link measurements from completed range requests, as moving averages: the time to the first byte, and the
 	// rate at which one connection then receives
-	double latency_seconds_ = 0;
-	double throughput_ = 0; // bytes per second
+	std::atomic<double> latency_seconds_ {0};
+	std::atomic<double> throughput_ {0}; // bytes per second
 	void RecordTransfer(CURL *easy, size_t bytes) {
 		curl_off_t first_byte_us = 0;
 		curl_off_t total_us = 0;
@@ -1074,12 +1166,14 @@ private:
 		}
 		constexpr double WEIGHT = 0.25;
 		double latency = static_cast<double>(first_byte_us) / 1e6;
-		latency_seconds_ = latency_seconds_ == 0 ? latency : (1 - WEIGHT) * latency_seconds_ + WEIGHT * latency;
+		double previous_latency = latency_seconds_;
+		latency_seconds_ = previous_latency == 0 ? latency : (1 - WEIGHT) * previous_latency + WEIGHT * latency;
 		// Too short a transfer says little about the rate
 		double receive_seconds = static_cast<double>(total_us - first_byte_us) / 1e6;
 		if (bytes >= size_t(256) * 1024 && receive_seconds > 0.001) {
 			double rate = static_cast<double>(bytes) / receive_seconds;
-			throughput_ = throughput_ == 0 ? rate : (1 - WEIGHT) * throughput_ + WEIGHT * rate;
+			double previous_rate = throughput_;
+			throughput_ = previous_rate == 0 ? rate : (1 - WEIGHT) * previous_rate + WEIGHT * rate;
 		}
 	}
 
@@ -1208,6 +1302,14 @@ private:
 			curl_easy_setopt(curl_, CURLOPT_RANGE, nullptr);
 		}
 
+		long logged_status = 0;
+		if (res == CURLE_OK) {
+			curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &logged_status);
+		}
+		LogRequest(curl_, url_, offset, size, res, logged_status);
+		stats_requests_++;
+		stats_bytes_fetched_ += response_buffer.size();
+
 		outcome.code = res;
 		if (res != CURLE_OK) {
 			outcome.transport_error = curl_easy_strerror(res);
@@ -1257,8 +1359,10 @@ private:
 				break;
 			}
 			attempt++;
+			stats_retries_++;
 			WaitBeforeRetry(config_, attempt, outcome.http_code);
 		}
+		stats_failed_reads_++;
 		if (attempt > 0) {
 			fail_fast_until_ = std::chrono::steady_clock::now() + (std::chrono::steady_clock::now() - started);
 		}
@@ -1457,6 +1561,7 @@ struct H5FD_http_t {
 // Forward declarations of VFD callbacks
 static H5FD_t *H5FD_http_open(const char *name, unsigned flags, hid_t fapl_id, haddr_t maxaddr);
 static herr_t H5FD_http_close(H5FD_t *file);
+static herr_t H5FD_http_get_handle(H5FD_t *file, hid_t fapl, void **file_handle);
 static haddr_t H5FD_http_get_eoa(const H5FD_t *file, H5FD_mem_t type);
 static herr_t H5FD_http_set_eoa(H5FD_t *file, H5FD_mem_t type, haddr_t addr);
 static haddr_t H5FD_http_get_eof(const H5FD_t *file, H5FD_mem_t type);
@@ -1495,7 +1600,7 @@ static const H5FD_class_t H5FD_http_g = {
     H5FD_http_get_eoa,        // get_eoa
     H5FD_http_set_eoa,        // set_eoa
     H5FD_http_get_eof,        // get_eof
-    nullptr,                  // get_handle
+    H5FD_http_get_handle,     // get_handle
     H5FD_http_read,           // read
     H5FD_http_write,          // write
     nullptr,                  // read_vector
@@ -1538,7 +1643,7 @@ static const H5FD_class_t H5FD_http_g = {
     H5FD_http_get_eoa,        // get_eoa
     H5FD_http_set_eoa,        // set_eoa
     H5FD_http_get_eof,        // get_eof
-    nullptr,                  // get_handle
+    H5FD_http_get_handle,     // get_handle
     H5FD_http_read,           // read
     H5FD_http_write,          // write
     nullptr,                  // flush
@@ -1651,6 +1756,13 @@ static H5FD_t *H5FD_http_open(const char *name, unsigned flags, hid_t fapl_id, h
 	return reinterpret_cast<H5FD_t *>(file);
 }
 
+// The HttpClient of an open file (H5Fget_vfd_handle), for GetRemoteFileStats
+static herr_t H5FD_http_get_handle(H5FD_t *_file, hid_t fapl, void **file_handle) {
+	(void)fapl;
+	*file_handle = reinterpret_cast<H5FD_http_t *>(_file)->client.get();
+	return 0;
+}
+
 static herr_t H5FD_http_close(H5FD_t *_file) {
 	H5FD_http_t *file = reinterpret_cast<H5FD_http_t *>(_file);
 	delete file;
@@ -1751,6 +1863,27 @@ herr_t H5Pget_fapl_http(hid_t fapl_id, H5FD_http_fapl_t *config) {
 
 	*config = *driver_info;
 	return 0;
+}
+
+bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats) {
+	if (H5FD_HTTP_g == H5I_INVALID_HID) {
+		return false;
+	}
+	hid_t fapl = H5Fget_access_plist(file);
+	if (fapl < 0) {
+		return false;
+	}
+	bool is_http = H5Pget_driver(fapl) == H5FD_HTTP_g;
+	void *handle = nullptr;
+	if (is_http && H5Fget_vfd_handle(file, fapl, &handle) < 0) {
+		handle = nullptr;
+	}
+	H5Pclose(fapl);
+	if (!handle) {
+		return false;
+	}
+	static_cast<const HttpClient *>(handle)->GetStats(stats);
+	return true;
 }
 
 hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {

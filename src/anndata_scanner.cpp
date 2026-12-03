@@ -2,6 +2,7 @@
 #include "include/duckdb_compat.hpp"
 #include "include/s3_credentials.hpp"
 #include "include/glob_handler.hpp"
+#include "include/anndata_logging.hpp"
 #include "include/schema_harmonizer.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -3160,6 +3161,20 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		         "entry: var_idx_1, var_idx_2 and value. path works as in anndata_scan_obs; with a glob the rows of "
 		         "every file are concatenated, not harmonized, and tagged with _file_name.",
 		         "SELECT * FROM anndata_scan_varp('data.h5ad', 'correlations');");
+		docs.Register(loader);
+	}
+
+	// anndata_remote_stats: counters of the open remote files (anndata_logging.cpp)
+	{
+		DocumentedTableFunction docs({"anndata", "introspection"});
+		auto stats_func = GetAnndataRemoteStatsFunction();
+		docs.Add(stats_func, {},
+		         "List the remote .h5ad files open now (the last 8 used stay open) with their read counters since "
+		         "they were opened: reads HDF5 made and how many the block cache served alone, range requests, bytes "
+		         "fetched, retries, failed reads, the measured latency and per-connection throughput, and the "
+		         "read-ahead window cap. Use it to see why a remote scan is slow; CALL enable_logging('HTTP') logs "
+		         "each request.",
+		         "SELECT url, requests, bytes_fetched, cache_hit_reads, reads FROM anndata_remote_stats();");
 		docs.Register(loader);
 	}
 

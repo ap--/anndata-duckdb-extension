@@ -378,3 +378,51 @@ RESET anndata_http_readahead_streams;
 
 statement ok
 RESET anndata_http_max_readahead;
+
+# =============================================================================
+# Test 21: The driver's requests are logged as DuckDB HTTP log entries, and counted by anndata_remote_stats()
+# =============================================================================
+
+statement ok
+CALL enable_logging('HTTP', storage = 'memory');
+
+query I
+SELECT COUNT(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_obsm_varm.h5ad');
+----
+100
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT COUNT(*) > 0, bool_and(message LIKE '%test_obsm_varm.h5ad%')
+FROM duckdb_logs WHERE type = 'HTTP' AND message LIKE '%test_obsm_varm%';
+----
+true	true
+
+query III
+SELECT requests > 0, bytes_fetched > 0, reads >= cache_hit_reads
+FROM anndata_remote_stats() WHERE url LIKE '%test_obsm_varm.h5ad';
+----
+true	true	true
+
+# =============================================================================
+# Test 22: anndata_remote_io = 'duckdb' reads through DuckDB's file system (httpfs) and gives the same result
+# =============================================================================
+
+statement ok
+SET anndata_remote_io = 'duckdb';
+
+query I
+SELECT [count(*), sum(obs_idx * 400 + var_idx)::BIGINT, sum(value)::BIGINT] = getvariable('local_x')
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+true
+
+query I
+SELECT COUNT(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_obsm_varm.h5ad');
+----
+100
+
+statement ok
+RESET anndata_remote_io;

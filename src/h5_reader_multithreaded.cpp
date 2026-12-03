@@ -47,11 +47,15 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 	});
 
 	// Get shared file handle from cache
+	log_context = remote_config ? remote_config->context : nullptr;
 	try {
+		RemoteLogScope log_scope(log_context);
 		file_handle = H5FileCache::Open(file_path, remote_config);
 		if (!file_handle || *file_handle < 0) {
 			throw IOException("Failed to get valid file handle from cache");
 		}
+	} catch (const Exception &) {
+		throw;
 	} catch (const std::exception &e) {
 		// Re-throw with the original error message which is already descriptive
 		// Use explicit string construction to avoid format string interpretation
@@ -550,29 +554,29 @@ bool H5ReaderMultithreaded::IsValidAnnData() {
 }
 
 bool H5ReaderMultithreaded::HasObs() {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return H5LinkExists(*file_handle, "/obs");
 }
 
 bool H5ReaderMultithreaded::HasVar() {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return H5LinkExists(*file_handle, "/var");
 }
 
 bool H5ReaderMultithreaded::HasX() {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return H5LinkExists(*file_handle, "/X");
 }
 
 bool H5ReaderMultithreaded::HasGroup(const std::string &group_name) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return H5LinkExists(*file_handle, group_name.c_str());
 }
 
 // Get number of observations (cells)
 size_t H5ReaderMultithreaded::GetObsCount() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		// Check if /obs is a compound dataset (older AnnData format)
@@ -662,7 +666,7 @@ size_t H5ReaderMultithreaded::GetRawVarCount() {
 
 size_t H5ReaderMultithreaded::GetVarCountAtPath(const std::string &var_path, const std::string &x_path) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		// Check if var is a compound dataset (older AnnData format)
@@ -750,7 +754,7 @@ size_t H5ReaderMultithreaded::GetVarCountAtPath(const std::string &var_path, con
 
 std::vector<H5ReaderMultithreaded::ColumnInfo> H5ReaderMultithreaded::GetObsColumns() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	// Check if /obs is a compound dataset (older AnnData format)
 	if (IsCompoundDataset("/obs")) {
@@ -817,7 +821,7 @@ std::vector<H5ReaderMultithreaded::ColumnInfo> H5ReaderMultithreaded::GetVarColu
 }
 
 std::string H5ReaderMultithreaded::GetDataFrameIndexColumn(const std::string &frame_path) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	try {
 		if (!IsGroupPresent(frame_path)) {
 			return "";
@@ -836,7 +840,7 @@ std::vector<H5ReaderMultithreaded::ColumnInfo> H5ReaderMultithreaded::GetRawVarC
 std::vector<H5ReaderMultithreaded::ColumnInfo>
 H5ReaderMultithreaded::GetVarColumnsAtPath(const std::string &var_path, const std::string &idx_col_name) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	// Check if var is a compound dataset (older AnnData format)
 	if (IsCompoundDataset(var_path)) {
@@ -900,7 +904,7 @@ H5ReaderMultithreaded::GetVarColumnsAtPath(const std::string &var_path, const st
 
 void H5ReaderMultithreaded::ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		// Synthetic obs_idx column (row index)
@@ -1326,7 +1330,7 @@ void H5ReaderMultithreaded::ReadRawVarColumn(const std::string &column_name, Vec
 void H5ReaderMultithreaded::ReadVarColumnAtPath(const std::string &var_path, const std::string &column_name,
                                                 Vector &result, idx_t offset, idx_t count) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		// Synthetic var_idx column (row index)
@@ -1389,7 +1393,7 @@ std::string H5ReaderMultithreaded::GetCategoricalValue(const std::string &group_
 
 H5ReaderMultithreaded::XMatrixInfo H5ReaderMultithreaded::GetXMatrixInfo() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	XMatrixInfo info;
 	info.n_obs = GetObsCount();
@@ -1426,13 +1430,13 @@ H5ReaderMultithreaded::XMatrixInfo H5ReaderMultithreaded::GetXMatrixInfo() {
 }
 
 bool H5ReaderMultithreaded::HasRawData() {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return IsGroupPresent("/raw");
 }
 
 H5ReaderMultithreaded::XMatrixInfo H5ReaderMultithreaded::GetRawXMatrixInfo() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	XMatrixInfo info;
 	info.n_obs = GetObsCount();    // raw shares obs with main
@@ -1498,7 +1502,7 @@ std::vector<std::string> H5ReaderMultithreaded::GetRawVarNames(const std::string
 std::vector<std::string> H5ReaderMultithreaded::GetVarNamesAtPath(const std::string &var_path,
                                                                   const std::string &column_name, size_t var_count) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<std::string> names;
 	try {
@@ -1857,7 +1861,7 @@ void H5ReaderMultithreaded::ReadXMatrix(idx_t obs_start, idx_t obs_count, idx_t 
 void H5ReaderMultithreaded::ReadXMatrixBatch(idx_t row_start, idx_t row_count, idx_t col_start, idx_t col_count,
                                              DataChunk &output) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		auto x_info = GetXMatrixInfo();
@@ -1980,19 +1984,19 @@ H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseXMatrix
 
 H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseXMatrixCSR(idx_t obs_start, idx_t obs_count,
                                                                                     idx_t var_start, idx_t var_count) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return ReadSparseMatrixCSR("/X", obs_start, obs_count, var_start, var_count);
 }
 
 H5ReaderMultithreaded::SparseMatrixData H5ReaderMultithreaded::ReadSparseXMatrixCSC(idx_t obs_start, idx_t obs_count,
                                                                                     idx_t var_start, idx_t var_count) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	return ReadSparseMatrixCSC("/X", obs_start, obs_count, var_start, var_count);
 }
 
 std::vector<H5ReaderMultithreaded::MatrixInfo> H5ReaderMultithreaded::GetObsmMatrices() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<MatrixInfo> matrices;
 
@@ -2055,7 +2059,7 @@ std::vector<H5ReaderMultithreaded::MatrixInfo> H5ReaderMultithreaded::GetRawVarm
 std::vector<H5ReaderMultithreaded::MatrixInfo>
 H5ReaderMultithreaded::GetVarmMatricesAtPath(const std::string &varm_path) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<MatrixInfo> matrices;
 
@@ -2110,7 +2114,7 @@ H5ReaderMultithreaded::GetVarmMatricesAtPath(const std::string &varm_path) {
 void H5ReaderMultithreaded::ReadObsmMatrix(const std::string &matrix_name, idx_t row_start, idx_t row_count,
                                            idx_t col_idx, Vector &result) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		std::string dataset_path = "/obsm/" + matrix_name;
@@ -2194,7 +2198,7 @@ void H5ReaderMultithreaded::ReadRawVarmMatrix(const std::string &matrix_name, id
 void H5ReaderMultithreaded::ReadVarmMatrixAtPath(const std::string &varm_path, const std::string &matrix_name,
                                                  idx_t row_start, idx_t row_count, idx_t col_idx, Vector &result) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	try {
 		std::string dataset_path = varm_path + "/" + matrix_name;
@@ -2267,7 +2271,7 @@ void H5ReaderMultithreaded::ReadVarmMatrixAtPath(const std::string &varm_path, c
 
 std::vector<H5ReaderMultithreaded::LayerInfo> H5ReaderMultithreaded::GetLayers() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<LayerInfo> layers;
 
@@ -2402,7 +2406,7 @@ std::vector<H5ReaderMultithreaded::LayerInfo> H5ReaderMultithreaded::GetLayers()
 void H5ReaderMultithreaded::ReadLayerMatrix(const std::string &layer_name, idx_t row_idx, idx_t start_col, idx_t count,
                                             DataChunk &output, const std::vector<std::string> &var_names) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::string layer_path = "/layers/" + layer_name;
 
@@ -2526,7 +2530,7 @@ void H5ReaderMultithreaded::ReadLayerMatrixBatch(const std::string &layer_name, 
 void H5ReaderMultithreaded::ReadMatrixBatch(const std::string &path, idx_t row_start, idx_t row_count, idx_t col_start,
                                             idx_t col_count, DataChunk &output, bool is_layer) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	// First column is always obs_idx
 	auto &obs_idx_vec = output.data[0];
@@ -2715,7 +2719,7 @@ void H5ReaderMultithreaded::ReadMatrixColumns(const std::string &path, idx_t row
                                               const std::vector<idx_t> &matrix_col_indices, DataChunk &output,
                                               bool is_layer) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	// If no columns requested, just return empty result
 	if (matrix_col_indices.empty()) {
@@ -3002,7 +3006,7 @@ static void CollectUnsItems(hid_t file_handle, const std::string &base_path, con
 
 std::vector<H5ReaderMultithreaded::UnsInfo> H5ReaderMultithreaded::GetUnsKeys(bool read_array_values) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<UnsInfo> uns_keys;
 
@@ -3019,7 +3023,7 @@ std::vector<H5ReaderMultithreaded::UnsInfo> H5ReaderMultithreaded::GetUnsKeys(bo
 
 std::vector<std::string> H5ReaderMultithreaded::ReadUnsArrayAsStrings(const std::string &key) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::string path = "/uns/" + key;
 	H5DatasetHandle dataset(*file_handle, path);
@@ -3044,7 +3048,7 @@ std::vector<std::string> H5ReaderMultithreaded::ReadUnsArrayAsStrings(const std:
 
 Value H5ReaderMultithreaded::ReadUnsScalar(const std::string &key) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::string path = "/uns/" + key;
 
@@ -3112,7 +3116,7 @@ Value H5ReaderMultithreaded::ReadUnsScalar(const std::string &key) {
 
 void H5ReaderMultithreaded::ReadUnsArray(const std::string &key, Vector &result, idx_t offset, idx_t count) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::string path = "/uns/" + key;
 
@@ -3223,7 +3227,7 @@ void H5ReaderMultithreaded::ReadUnsArray(const std::string &key, Vector &result,
 
 std::vector<std::string> H5ReaderMultithreaded::GetObspKeys() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<std::string> keys;
 
@@ -3252,7 +3256,7 @@ std::vector<std::string> H5ReaderMultithreaded::GetObspKeys() {
 
 std::vector<std::string> H5ReaderMultithreaded::GetVarpKeys() {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::vector<std::string> keys;
 
@@ -3281,7 +3285,7 @@ std::vector<std::string> H5ReaderMultithreaded::GetVarpKeys() {
 
 H5ReaderMultithreaded::SparseMatrixInfo H5ReaderMultithreaded::GetObspMatrixInfo(const std::string &key) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	SparseMatrixInfo info;
 	std::string matrix_path = "/obsp/" + key;
@@ -3334,7 +3338,7 @@ H5ReaderMultithreaded::SparseMatrixInfo H5ReaderMultithreaded::GetObspMatrixInfo
 
 H5ReaderMultithreaded::SparseMatrixInfo H5ReaderMultithreaded::GetVarpMatrixInfo(const std::string &key) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	SparseMatrixInfo info;
 	std::string matrix_path = "/varp/" + key;
@@ -3388,7 +3392,7 @@ H5ReaderMultithreaded::SparseMatrixInfo H5ReaderMultithreaded::GetVarpMatrixInfo
 void H5ReaderMultithreaded::ReadObspMatrix(const std::string &key, Vector &row_result, Vector &col_result,
                                            Vector &value_result, idx_t offset, idx_t count) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::string matrix_path = "/obsp/" + key;
 
@@ -3469,7 +3473,7 @@ void H5ReaderMultithreaded::ReadObspMatrix(const std::string &key, Vector &row_r
 void H5ReaderMultithreaded::ReadVarpMatrix(const std::string &key, Vector &row_result, Vector &col_result,
                                            Vector &value_result, idx_t offset, idx_t count) {
 	// Acquire global lock for HDF5 operations (no-op if library is threadsafe)
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	std::string matrix_path = "/varp/" + key;
 

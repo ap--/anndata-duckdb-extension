@@ -344,3 +344,41 @@ SELECT COUNT(*) FROM anndata_scan_varp('s3://data/test_comprehensive.h5ad', 'cor
 
 statement ok
 DROP SECRET minio_secret;
+
+# =============================================================================
+# anndata_remote_io = 'duckdb': the same signed S3 reads through httpfs, with the same secret
+# =============================================================================
+
+statement ok
+CREATE SECRET minio_secret (
+    TYPE S3,
+    KEY_ID '${ANNDATA_TEST_S3_ACCESS_KEY}',
+    SECRET '${ANNDATA_TEST_S3_SECRET_KEY}',
+    ENDPOINT '${ANNDATA_TEST_S3_ENDPOINT}',
+    URL_STYLE 'path',
+    USE_SSL false
+);
+
+query I
+SELECT COUNT(*) FROM anndata_scan_x_long('s3://data/test_large_sparse.h5ad');
+----
+599970
+
+statement ok
+SET anndata_remote_io = 'duckdb';
+
+query I
+SELECT COUNT(*) FROM anndata_scan_x_long('s3://data/test_large_sparse.h5ad');
+----
+599970
+
+query I
+SELECT COUNT(*) FROM anndata_scan_obs('s3://data/test_comprehensive.h5ad');
+----
+100
+
+statement ok
+RESET anndata_remote_io;
+
+statement ok
+DROP SECRET minio_secret;

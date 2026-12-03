@@ -113,6 +113,7 @@ inline H5FileCache::RemoteConfig GetRemoteConfig(ClientContext &context, const s
 		config = H5FileCache::RemoteConfig();
 	}
 	ApplyRemoteIOSettings(context, config);
+	config.context = &context;
 	return config;
 }
 

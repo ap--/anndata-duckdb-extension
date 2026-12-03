@@ -125,6 +125,44 @@ struct RemoteReadFailure {
 	size_t attempts = 0;
 };
 
+// A finished range request (or HEAD, size 0) of the HTTP driver, for logging
+struct RemoteRequestInfo {
+	const char *method = "GET";
+	std::string url;
+	uint64_t offset = 0;
+	uint64_t size = 0;
+	long http_code = 0; // 0 if no HTTP answer came back
+	std::string error;  // curl's error, when there was no answer
+	int64_t start_epoch_us = 0;
+	int64_t duration_us = 0;
+};
+
+// Called on the thread that made the request (HDF5's caller), for every request; nullptr to stop
+typedef void (*remote_request_logger_t)(const RemoteRequestInfo &info);
+void SetRemoteRequestLogger(remote_request_logger_t logger);
+
+// Counters of an open remote file, since it was opened
+struct RemoteFileStats {
+	std::string url;
+	uint64_t file_size = 0;
+	uint64_t block_size = 0;
+	uint64_t cache_size = 0;
+	uint64_t cached_bytes = 0;
+	uint64_t reads = 0;           // reads HDF5 made
+	uint64_t cache_hit_reads = 0; // ... served from the block cache alone
+	uint64_t bytes_read = 0;      // bytes HDF5 read
+	uint64_t requests = 0;        // range requests sent (read-ahead and misses, with retries)
+	uint64_t bytes_fetched = 0;
+	uint64_t retries = 0;
+	uint64_t failed_reads = 0; // misses that failed after their retries
+	double latency_seconds = 0;
+	double throughput = 0; // bytes per second per connection
+	uint64_t max_readahead = 0;
+};
+
+// Counters of `file` if the HTTP driver reads it; false otherwise. Call with HDF5's lock held.
+bool GetRemoteFileStats(hid_t file, RemoteFileStats &stats);
+
 // Takes (and forgets) the read failure the driver recorded on this thread; false if there is none
 bool TakeLastReadFailure(RemoteReadFailure &failure);
 

@@ -86,7 +86,7 @@ static bool ReadShapeAttribute(hid_t obj, const char *name, idx_t &rows, idx_t &
 }
 
 H5ReaderMultithreaded::MatrixLayout H5ReaderMultithreaded::GetMatrixLayout(const std::string &path) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 
 	MatrixLayout layout;
 	layout.path = path;
@@ -159,14 +159,14 @@ H5ReaderMultithreaded::MatrixLayout H5ReaderMultithreaded::GetMatrixLayout(const
 
 void H5ReaderMultithreaded::ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count,
                                        std::vector<int64_t> &result) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	result.resize(count);
 	ReadRange1D(*file_handle, layout.path + "/indptr", start, count, H5T_NATIVE_INT64, result.data());
 }
 
 void H5ReaderMultithreaded::ReadSparseElements(const MatrixLayout &layout, idx_t lo, idx_t hi,
                                                std::vector<int64_t> &indices, std::vector<data_t> &values) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	idx_t count = hi - lo;
 	indices.resize(count);
 	values.resize(count * GetTypeIdSize(layout.value_type.InternalType()));
@@ -176,7 +176,7 @@ void H5ReaderMultithreaded::ReadSparseElements(const MatrixLayout &layout, idx_t
 
 void H5ReaderMultithreaded::ReadDenseRows(const MatrixLayout &layout, idx_t row_lo, idx_t row_hi,
                                           std::vector<data_t> &values) {
-	auto h5_lock = H5GlobalLock::Acquire();
+	auto h5_lock = Lock();
 	hsize_t offset[2] = {row_lo, 0};
 	hsize_t extent[2] = {row_hi - row_lo, layout.n_var};
 	values.resize(extent[0] * extent[1] * GetTypeIdSize(layout.value_type.InternalType()));

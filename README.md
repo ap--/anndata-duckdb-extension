@@ -182,6 +182,23 @@ On a high-latency link (another region), a larger cache lets the read-ahead wind
 SET anndata_http_cache_size = 268435456; -- 256 MiB
 ```
 
+To see why a remote read is slow, log its requests with DuckDB's HTTP log type, or look at the counters of the
+open files:
+
+```sql
+CALL enable_logging('HTTP', storage = 'memory');
+SELECT count(*) FROM anndata_scan_obs('https://example.com/data.h5ad');
+SELECT message FROM duckdb_logs WHERE type = 'HTTP';  -- one entry per range request
+
+SELECT url, reads, cache_hit_reads, requests, bytes_fetched, retries, latency_ms, throughput_mb_s
+FROM anndata_remote_stats();
+```
+
+The extension reads remote files with its own HTTP/S3 client. `SET anndata_remote_io = 'duckdb'` reads them
+through DuckDB's file system (httpfs) instead, so that httpfs's settings, secret providers, logging and caches
+apply, and `gs://` URLs work. It is slower: httpfs reads one range at a time, and a 242 MB scan that takes 6 s
+with the default took 32 s.
+
 You can also use the function syntax:
 ```sql
 -- Load the extension

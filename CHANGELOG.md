@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Remote reads can be diagnosed from SQL.**
+  - `CALL enable_logging('HTTP')` now logs every range request of the extension's HTTP/S3 client as an `HTTP`
+    entry in `duckdb_logs`, in httpfs's format. Before, the extension's requests did not appear at all.
+  - `anndata_remote_stats()` returns the counters of each open remote file: reads and block-cache hits,
+    requests, bytes fetched, retries, failed reads, measured latency and throughput, read-ahead cap.
+- **`SET anndata_remote_io = 'duckdb'`** reads remote files through DuckDB's file system (httpfs), so that
+  httpfs's settings, secret providers, logging and caches apply and `gs://` works. The default stays the
+  extension's own client (`'curl'`), which keeps several requests in flight: a 242 MB scan took 6 s with it and
+  32 s through httpfs.
 - **`anndata_info` reports the obs and var index columns** as `obs_index_column` and `var_index_column`
   (`raw_var_index_column` for raw/var). AnnData names the column holding the cell or gene ids in the dataframe's
   `_index` attribute. It is `_index` unless the pandas index had a name when the file was written: 11 of the 60

@@ -45,6 +45,38 @@ SET anndata_http_readahead_streams = 0;
 ----
 anndata_http_readahead_streams must be between 1 and 1024, got 0
 
+query I
+SELECT current_setting('anndata_remote_io');
+----
+curl
+
+statement ok
+SET anndata_remote_io = 'DuckDB';
+
+query I
+SELECT current_setting('anndata_remote_io');
+----
+duckdb
+
+statement error
+SET anndata_remote_io = 'ftp';
+----
+anndata_remote_io must be 'curl' or 'duckdb', got 'ftp'
+
+statement ok
+RESET anndata_remote_io;
+
+statement error
+SELECT * FROM anndata_scan_obs('gs://bucket/data.h5ad');
+----
+gs:// URLs are read through DuckDB's file system
+
+# No remote file is open
+query I
+SELECT COUNT(*) FROM anndata_remote_stats();
+----
+0
+
 # Local files are not affected
 statement ok
 SET anndata_http_cache_size = 0;

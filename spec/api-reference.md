@@ -278,6 +278,16 @@ Sizes are in bytes. They apply to remote files opened after they are set
 | `anndata_http_concurrency` | UBIGINT | 8 | Range requests in flight per file |
 | `anndata_http_readahead_streams` | UBIGINT | 4 | Sequential read streams tracked per file |
 | `anndata_http_max_readahead` | UBIGINT | 0 | Largest read-ahead window; 0 sizes it from the measured latency and throughput |
+| `anndata_remote_io` | VARCHAR | 'curl' | `'curl'`: the extension's HTTP/S3 client. `'duckdb'`: DuckDB's file system (httpfs settings, secrets, logging and caches apply; `gs://` works), slower |
+
+Timeouts and retries follow httpfs's `http_timeout`, `http_retries`, `http_retry_wait_ms`, `http_retry_backoff`
+and `http_retry_throttled_wait_ms` when httpfs is loaded, and the same defaults otherwise.
+
+`CALL enable_logging('HTTP')` logs each range request of the extension's client as an `HTTP` entry in
+`duckdb_logs`, in httpfs's format. `anndata_remote_stats()` returns one row per open remote file: `url`,
+`file_size`, `block_size`, `cache_size`, `cached_bytes`, `reads` and `cache_hit_reads` (HDF5's reads, and those
+the block cache served alone), `bytes_read`, `requests`, `bytes_fetched`, `retries`, `failed_reads`,
+`latency_ms`, `throughput_mb_s` (per connection) and `max_readahead`.
 
 ### Global Settings
 

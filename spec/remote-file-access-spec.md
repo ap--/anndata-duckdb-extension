@@ -485,6 +485,28 @@ ATTACH 'https://example.com/nonexistent.h5ad' AS data (TYPE ANNDATA);
 -- Error: Remote file not found (HTTP 404)
 ```
 
+### Logging and statistics
+
+- **Requests are logged** as DuckDB `HTTP` log entries, shaped like httpfs's (method, URL without query
+  string or user info, `Range` header, start time, duration, status or curl error), so
+  `CALL enable_logging('HTTP')` shows them next to DuckDB's own. The driver has no connection, so a reader
+  sets its `ClientContext` as the destination (thread-local) while it holds HDF5's lock (`H5ReaderMultithreaded::Lock`);
+  HDF5 calls the driver on that thread.
+- **`anndata_remote_stats()`** lists the open remote files (`H5FileCache::OpenFiles`, through the driver's
+  `get_handle` callback) with counters since open: HDF5's reads and those the cache served alone, requests,
+  bytes fetched, retries, failed reads, measured latency and throughput, and the read-ahead cap.
+
+### DuckDB's file system (`anndata_remote_io = 'duckdb'`)
+
+The wasm driver over `duckdb::FileSystem` ([wasm-support-spec.md](wasm-support-spec.md)) is also available
+natively, as an option. It opens with the connection's file system, so httpfs's secrets, settings, logging and
+external file cache apply, and `gs://` works. Its handles read through a `FileHandle` of that connection:
+`H5FileCache` keys them by connection and keeps none in its LRU, so they close with the last reader of the
+connection's queries.
+
+It is not the default: httpfs reads one range at a time per handle. A full `anndata_scan_x_long` of the 242 MB
+file at 90 ms took 32 s, against 6.1 s through the curl driver; the obs scan 2.7 s against 0.5 s.
+
 ### Retries and read errors
 
 Every range request (and the HEAD at open) is retried when a later attempt can succeed: curl transport errors

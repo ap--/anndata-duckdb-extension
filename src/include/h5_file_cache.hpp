@@ -27,6 +27,8 @@
 
 namespace duckdb {
 
+class ClientContext;
+
 // Global lock for HDF5 operations when library is not threadsafe.
 // On threadsafe builds (the vcpkg builds for Linux/macOS), Acquire() returns an empty lock (no overhead).
 // On non-threadsafe builds (Windows, or Homebrew's HDF5 on macOS), all HDF5 operations are serialized, so every
@@ -97,6 +99,11 @@ public:
 		size_t retry_wait_ms = 100;
 		double retry_backoff = 4;
 		size_t retry_throttled_wait_ms = 0;
+		// anndata_remote_io = 'duckdb': read remote files through DuckDB's file system (httpfs) instead of curl
+		bool duckdb_io = false;
+		// The connection opening the file: the destination of request logs, and DuckDB's file system (and secrets)
+		// for duckdb_io. Only used while opening; not part of the fingerprint.
+		ClientContext *context = nullptr;
 
 		// Everything that affects how a file is opened and read, so that a changed setting (or credential) opens
 		// the file again instead of reusing a handle opened with the old one
@@ -108,7 +115,7 @@ public:
 			}
 			for (size_t value : {prefetch_size, cache_size, block_size, concurrency, readahead_streams, max_readahead,
 			                     static_cast<size_t>(timeout_seconds), static_cast<size_t>(s3_use_ssl), retries,
-			                     retry_wait_ms, retry_throttled_wait_ms}) {
+			                     retry_wait_ms, retry_throttled_wait_ms, static_cast<size_t>(duckdb_io)}) {
 				result += std::to_string(value);
 				result += '\x1f';
 			}
@@ -124,13 +131,27 @@ public:
 		// Detect URL scheme
 		bool is_s3 = (path.rfind("s3://", 0) == 0 || path.rfind("s3a://", 0) == 0);
 		bool is_http = (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0);
-		bool is_remote = is_s3 || is_http;
+		bool is_gcs = path.rfind("gs://", 0) == 0;
+		bool is_remote = is_s3 || is_http || is_gcs;
+		// anndata_remote_io = 'duckdb': through DuckDB's file system, which also reads gs://
+		bool via_duckdb = is_remote && remote_config && remote_config->duckdb_io && remote_config->context;
+#ifndef __EMSCRIPTEN__
+		if (is_gcs && !via_duckdb) {
+			throw std::runtime_error("gs:// URLs are read through DuckDB's file system: LOAD httpfs, then SET "
+			                         "anndata_remote_io = 'duckdb': " +
+			                         path);
+		}
+#endif
 
-		// A remote file is cached per configuration
+		// A remote file is cached per configuration; one read through DuckDB's file system also per connection, whose
+		// file system it was opened with
 		std::string key = path;
 		if (is_remote) {
 			key += '\x1e';
 			key += remote_config ? remote_config->Fingerprint() : RemoteConfig().Fingerprint();
+			if (via_duckdb) {
+				key += std::to_string(reinterpret_cast<uintptr_t>(remote_config->context));
+			}
 		}
 
 		// Check if we have a cached handle
@@ -138,7 +159,9 @@ public:
 		if (it != instance.map_.end()) {
 			if (auto sp = it->second.lock()) {
 				// Cached handle still alive - move to front of LRU
-				instance.AddToLRU(sp);
+				if (!via_duckdb) {
+					instance.AddToLRU(sp);
+				}
 				return sp;
 			}
 			// Weak pointer expired, remove from map
@@ -151,8 +174,13 @@ public:
 
 		hid_t file = H5I_INVALID_HID;
 
+#ifndef __EMSCRIPTEN__
+		if (via_duckdb) {
+			file = AnndataOpenViaDuckdbFS(path, *remote_config->context);
+		} else
+#endif
 #ifndef DUCKDB_NO_REMOTE_VFD
-		if (is_http || is_s3) {
+		    if (is_http || is_s3) {
 			// Use our HTTP VFD for all remote URLs (HTTP/HTTPS/S3)
 			// Includes block caching and SigV4 signing for S3
 			RemoteFileConfig config = ParseRemoteUrl(path);
@@ -254,10 +282,26 @@ public:
 		// Store weak pointer in cache
 		instance.map_[key] = handle;
 
-		// Keep handle alive in LRU cache
-		instance.AddToLRU(handle);
+		// Keep handle alive in LRU cache. Not one read through DuckDB's file system: it must not outlive the
+		// connection, and its readers (in the connection's queries) do not.
+		if (!via_duckdb) {
+			instance.AddToLRU(handle);
+		}
 
 		return handle;
+	}
+
+	// The files that are open now (cached or in use), for anndata_remote_stats()
+	static std::vector<std::shared_ptr<hid_t>> OpenFiles() {
+		static H5FileCache &instance = Instance();
+		std::lock_guard<std::mutex> guard(instance.mu_);
+		std::vector<std::shared_ptr<hid_t>> result;
+		for (auto &entry : instance.map_) {
+			if (auto handle = entry.second.lock()) {
+				result.push_back(std::move(handle));
+			}
+		}
+		return result;
 	}
 
 	// Clear the cache (useful for testing)
