@@ -84,9 +84,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Register the AnnData storage extension for ATTACH support
 	auto &config = DBConfig::GetConfig(db);
 	StorageExtension::Register(config, "anndata", CreateAnndataStorageExtension());
-
-	// Log that the extension is loaded
-	std::cout << "AnnData DuckDB Extension loaded successfully!" << std::endl;
 }
 
 void AnndataExtension::Load(ExtensionLoader &loader) {

@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - What went wrong in v0.16.0: the missing `osx_amd64` artifact failed one deploy job, which cancelled
     four other platform uploads.
   - Re-runs of the cancelled jobs are cancelled again because they inherit the failed matrix.
+- **Loading the extension no longer prints "AnnData DuckDB Extension loaded successfully!" to stdout.** Every
+  process that loaded it printed the line, which ended up in output that tools parse.
 
 ## [0.16.0] - 2026-11-03
 
