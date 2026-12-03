@@ -11,6 +11,7 @@
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include <algorithm>
+#include <deque>
 #include <iterator>
 
 namespace duckdb {
@@ -25,6 +26,9 @@ static constexpr idx_t TARGET_UNIT_ELEMENTS = idx_t(512) * 1024;
 // anndata/h5py chunk sparse arrays in roughly 10-20K elements, so a gap below a few chunks costs about the
 // same as the extra request (or chunk decompression) it saves.
 static constexpr idx_t MAX_GAP_ELEMENTS = idx_t(64) * 1024;
+// Remote files read past HDF5: a thread claims consecutive units up to about this many stored bytes and fetches
+// them in one round of concurrent requests, so that each unit does not wait a round trip of its own
+static constexpr uint64_t REMOTE_CLAIM_BYTES = uint64_t(16) * 1024 * 1024;
 
 //===--------------------------------------------------------------------===//
 // Bind
@@ -443,6 +447,11 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 	file->layout = file->reader->GetMatrixLayout(bind_data.matrix_path);
 	file->layout.value_type = bind_data.value_type;
 	auto &layout = file->layout;
+	Value chunk_reader;
+	if (!context.TryGetCurrentSetting("anndata_chunk_reader", chunk_reader) || chunk_reader.IsNull() ||
+	    BooleanValue::Get(chunk_reader)) {
+		file->reader->PlanSparseArrays(layout);
+	}
 
 	idx_t lo = MinValue(bind_data.hint_lo, layout.n_obs);
 	idx_t hi = MaxValue(lo, MinValue(bind_data.hint_hi, layout.n_obs));
@@ -530,6 +539,10 @@ struct XLongLocalState : public LocalTableFunctionState {
 	XLongUnit unit;
 	idx_t batch_index = 0;
 	bool loaded = false;
+	//! Further units claimed with this one (remote files), with their batch indexes, and their fetched chunks
+	shared_ptr<XLongFile> queued_file;
+	std::deque<std::pair<XLongUnit, idx_t>> queued;
+	std::shared_ptr<H5RawSource> fetched;
 	vector<int64_t> indices;
 	vector<data_t> values;
 	//! Emission cursor: the selection position, and the element within its major (INVALID_INDEX: its start)
@@ -558,26 +571,72 @@ static unique_ptr<LocalTableFunctionState> XLongInitLocal(ExecutionContext &cont
 	return std::move(result);
 }
 
-//! Hands the next unit to state; false when every file is done
+//! Stored bytes of a unit's indices and data, when they are read past HDF5
+static uint64_t UnitStoredBytes(const XLongFile &file, const XLongUnit &unit) {
+	return H5ArrayStoredBytes(*file.layout.indices_plan, unit.elem_lo, unit.elem_hi) +
+	       H5ArrayStoredBytes(*file.layout.data_plan, unit.elem_lo, unit.elem_hi);
+}
+
+//! Hands the next unit to state; false when every file is done. A remote file read past HDF5 hands out consecutive
+//! units up to REMOTE_CLAIM_BYTES (at most an even share of those left), whose chunks are then fetched at once.
 static bool ClaimUnit(ClientContext &context, const XLongBindData &bind_data, XLongGlobalState &gstate,
                       XLongLocalState &state) {
-	lock_guard<mutex> guard(gstate.lock);
-	while (gstate.file_idx < bind_data.files.size()) {
-		if (!gstate.file) {
-			gstate.file = PlanFile(context, bind_data, gstate.file_idx);
-			gstate.next_unit = 0;
-		}
-		if (gstate.next_unit < gstate.file->units.size()) {
-			state.file = gstate.file;
-			state.unit = gstate.file->units[gstate.next_unit++];
-			state.batch_index = gstate.next_batch++;
-			state.loaded = false;
-			return true;
-		}
-		gstate.file.reset();
-		gstate.file_idx++;
+	if (!state.queued.empty()) {
+		state.file = state.queued_file;
+		state.unit = state.queued.front().first;
+		state.batch_index = state.queued.front().second;
+		state.queued.pop_front();
+		state.loaded = false;
+		return true;
 	}
-	return false;
+	state.fetched.reset();
+	state.queued_file.reset();
+	{
+		lock_guard<mutex> guard(gstate.lock);
+		while (true) {
+			if (gstate.file_idx >= bind_data.files.size()) {
+				return false;
+			}
+			if (!gstate.file) {
+				gstate.file = PlanFile(context, bind_data, gstate.file_idx);
+				gstate.next_unit = 0;
+			}
+			if (gstate.next_unit < gstate.file->units.size()) {
+				break;
+			}
+			gstate.file.reset();
+			gstate.file_idx++;
+		}
+		auto &file = *gstate.file;
+		state.file = gstate.file;
+		state.unit = file.units[gstate.next_unit++];
+		state.batch_index = gstate.next_batch++;
+		state.loaded = false;
+		if (file.reader->IsRemote() && file.layout.indices_plan && file.layout.data_plan) {
+			idx_t left = file.units.size() - gstate.next_unit;
+			idx_t share = left / MaxValue<idx_t>(1, gstate.max_threads);
+			uint64_t bytes = UnitStoredBytes(file, state.unit);
+			while (state.queued.size() < share && gstate.next_unit < file.units.size()) {
+				auto &next = file.units[gstate.next_unit];
+				bytes += UnitStoredBytes(file, next);
+				if (bytes > REMOTE_CLAIM_BYTES) {
+					break;
+				}
+				state.queued.emplace_back(next, gstate.next_batch++);
+				gstate.next_unit++;
+			}
+		}
+	}
+	if (!state.queued.empty()) {
+		// Outside the claim lock: other threads claim while this one fetches
+		state.queued_file = state.file;
+		vector<std::pair<idx_t, idx_t>> ranges {{state.unit.elem_lo, state.unit.elem_hi}};
+		for (auto &queued : state.queued) {
+			ranges.emplace_back(queued.first.elem_lo, queued.first.elem_hi);
+		}
+		state.fetched = state.file->reader->PrefetchSparseElements(state.file->layout, ranges);
+	}
+	return true;
 }
 
 static void LoadUnit(XLongLocalState &state) {
@@ -587,7 +646,8 @@ static void LoadUnit(XLongLocalState &state) {
 		// Whole rows [major_lo, major_hi), so elem_lo (major_lo * n_var) is where the values start
 		file.reader->ReadDenseRows(file.layout, unit.major_lo, unit.major_hi, state.values);
 	} else {
-		file.reader->ReadSparseElements(file.layout, unit.elem_lo, unit.elem_hi, state.indices, state.values);
+		file.reader->ReadSparseElements(file.layout, unit.elem_lo, unit.elem_hi, state.indices, state.values,
+		                                state.fetched.get());
 	}
 	state.pos = unit.pos_lo;
 	state.elem = DConstants::INVALID_INDEX;

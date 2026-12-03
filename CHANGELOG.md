@@ -44,6 +44,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **`anndata_scan_x_long` reads X's data and indices past HDF5, so threads read in parallel.** HDF5 makes one call
+  at a time per process, and the network waits and the decompression happened inside it: more threads were not
+  faster, more processes were.
+  - HDF5 only plans: types, filters, chunk lists (remote: the B-tree read a level at a time, concurrently).
+  - The scan's threads fetch the chunks (remote: concurrent requests on pooled connections, without the HTTP
+    client's lock) and decode them: deflate (zlib, now linked directly), shuffle, Fletcher-32 and LZF.
+  - Remotely a thread fetches several consecutive units (up to 16 MiB) in one round.
+  - Other filters or storage go through HDF5, as does everything with `SET anndata_chunk_reader = false`. A
+    corrupt chunk names the dataset and its file offset.
+  - 98M entries, 8 threads: local 1.66 s → 0.35 s; over a 90 ms, 30 MB/s-per-connection link 6.0 s → 2.4 s
+    (2.0 s with 16 threads), the same with every third cell selected.
+- **The categories and string columns of remote obs/var frames are fetched in one round per unit**, not a round
+  trip per column: their heap IDs are decoded past HDF5 to find the global heap collections. 400k cells × 130
+  categorical columns over a 90 ms link: 20 columns 3.2 s → 2.1 s, all columns 8.5 s → 5.0 s.
 - **`anndata_scan_obs`, `anndata_scan_var` and `anndata_scan_raw_var` read only the columns a query uses**
   (projection pushdown). They read every column for every vector before; CELLxGENE obs frames have 23 to 137
   columns, and a query typically needs two.

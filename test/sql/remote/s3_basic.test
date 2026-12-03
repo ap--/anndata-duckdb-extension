@@ -338,6 +338,18 @@ SELECT COUNT(*) FROM anndata_scan_varp('s3://data/test_comprehensive.h5ad', 'cor
 ----
 250
 
+# Test 20: X's data and indices read past HDF5 with signed concurrent requests match the local file's
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('s3://data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle')
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle')
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('s3://data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle'))
+);
+----
+0
+
 # =============================================================================
 # Final cleanup
 # =============================================================================

@@ -126,6 +126,49 @@ Results: 54M-entry `raw/X` of a 1.4 GB census file, from a local server with inj
 The same scan of the local file takes 0.75 s, so remote scans are I/O-bound. Scattered selections still fetch
 a 1 MB block for a ~20 KB chunk; smaller blocks for isolated misses would be the next step.
 
+## Reading past HDF5 (`h5_chunk_reader.cpp`)
+
+HDF5 makes one call at a time per process: its thread-safe build serializes every API call, and our non-thread-
+safe builds take `H5GlobalLock`. Inside `H5Dread` the remote driver waits for the network and HDF5 inflates the
+chunks, so a scan's threads queued behind one another: 4 threads were slower than one, 4 processes twice as
+fast. Now HDF5 only plans, and the threads read the data:
+
+- **Plan** (`PlanSparseArrays`, once per file, under the lock): for `indices` and `data`, the element type, the
+  filter pipeline, contiguous or chunked storage, and the chunk list. Locally HDF5 lists the chunks
+  (`H5Dchunk_iter`); remotely `H5ReadChunkIndexes` reads the v1 B-tree a level at a time, each level's nodes
+  concurrently (128 small requests in flight), since HDF5 would read them a node per round trip.
+- **Fetch** without the lock: locally with positional reads (DuckDB's local file system), remotely with the HTTP
+  client's `FetchDirect`. It takes a curl multi handle from a pool, so that its connections stay warm, and runs
+  the transfers without the client's lock, so that threads' fetches overlap. Ranges merge across 64 KiB gaps and
+  split into pieces of at least 256 KiB, so that the requests in flight are used. Ranges that failed go through
+  the client's `Read`, which retries.
+- **Decode** on the scan's thread: deflate (zlib), shuffle, Fletcher-32 (both byte orders HDF5 accepts) and LZF,
+  last filter first, skipping the ones a chunk's filter mask names. Chunks never written read as zeros. The
+  elements are converted to the output type (`indices` to int64, `data` to the scan's value type).
+- **Fallback to HDF5** for anything else: other filters (szip, scale-offset, blosc, ...), big-endian or
+  non-IEEE types, a non-zero fill value, compact or virtual storage, a remote index other than a v1 B-tree,
+  `anndata_remote_io = 'duckdb'`, WASM, and `SET anndata_chunk_reader = false`. A corrupt chunk is an
+  `IOException` naming the dataset and the chunk's file offset.
+- **Remote claims of several units**: a thread claims consecutive units up to 16 MiB of stored chunks (at most
+  an even share of the units left) and fetches them in one round, so that one thread is not a round trip per
+  unit. Each unit keeps its own batch index.
+
+Measured on a 100k-cell file (98M `raw/X` entries, gzip-4, 8K-element data and 4K-element index chunks, 242 MB),
+the full scan and every third cell, against HDF5's reads of the previous release:
+
+| | 1 thread | 4 threads | 8 threads | 16 threads |
+|---|---|---|---|---|
+| local, full, before | 2.70 s | 1.64 s | 1.66 s | |
+| local, full, now | 1.99 s | 0.52 s | 0.35 s | |
+| 90 ms + 30 MB/s per connection, full, before | 6.4 s | | 6.0 s | |
+| same link, full, now | 6.6 s | 2.8 s | 2.4 s | 2.0 s |
+| same link, every 3rd cell, before | 6.1 s | 6.0 s | 6.0 s | |
+| same link, every 3rd cell, now | 6.4 s | 2.8 s | 2.2 s | 1.9 s |
+
+Planning a remote file (its two chunk indexes, 36K chunks in ~600 B-tree nodes) takes ~0.3 s more than
+HDF5's lazy reads. A unit's boundary chunks are fetched and decoded by both units that share them; aligning
+units to chunks is the next step.
+
 ## Tests
 
 `test/sql/anndata_x_long.test`, with `test/data/test_large_sparse.h5ad` from

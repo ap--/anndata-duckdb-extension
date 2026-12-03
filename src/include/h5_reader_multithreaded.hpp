@@ -5,6 +5,7 @@
 #include "h5_file_cache.hpp"
 #include "anndata_logging.hpp"
 #include "h5_format.hpp"
+#include "h5_chunk_reader.hpp"
 #if __has_include("duckdb/common/vector/dictionary_vector.hpp")
 #include "duckdb/common/vector/dictionary_vector.hpp"
 #endif
@@ -89,6 +90,9 @@ public:
 		};
 		ChunkIndex data_index;
 		ChunkIndex mask_index;
+		// Remote files, a dataset of variable-length strings: its elements as stored (heap IDs), from which a
+		// unit's prefetch finds the global heap collections that hold the unit's strings
+		std::shared_ptr<H5ArrayPlan> strings;
 
 		FrameColumn() = default;
 		FrameColumn(const FrameColumn &) = delete;
@@ -301,16 +305,32 @@ public:
 		// Type the values are read as. Starts as the stored type (FLOAT, DOUBLE, INTEGER, BIGINT,
 		// UINTEGER or UBIGINT); a caller may widen it and HDF5 converts while reading.
 		LogicalType value_type = LogicalType::DOUBLE;
+		// Sparse: indices and data as read past HDF5 (PlanSparseArrays); null to read them through HDF5
+		std::shared_ptr<const H5ArrayPlan> indices_plan;
+		std::shared_ptr<const H5ArrayPlan> data_plan;
 	};
 	MatrixLayout GetMatrixLayout(const std::string &path);
+
+	// Plans a sparse matrix's indices and data for ReadSparseElements to read past HDF5 (h5_chunk_reader.hpp), so
+	// that threads fetch and decode their elements in parallel; leaves the plans null where HDF5 must read them.
+	// Remote files: the chunk indexes are read a B-tree level at a time. Call before threads read the matrix.
+	void PlanSparseArrays(MatrixLayout &layout);
 
 	// indptr[start, start + count) of a sparse matrix, as int64
 	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result);
 
 	// Elements [lo, hi) of a sparse matrix: their column (CSR) or row (CSC) indices, and their values as
-	// layout.value_type (values holds hi - lo values of that type)
+	// layout.value_type (values holds hi - lo values of that type). With planned arrays, past HDF5, from `fetched`
+	// if given (PrefetchSparseElements).
 	void ReadSparseElements(const MatrixLayout &layout, idx_t lo, idx_t hi, std::vector<int64_t> &indices,
-	                        std::vector<data_t> &values);
+	                        std::vector<data_t> &values, H5RawSource *fetched = nullptr);
+	// With planned arrays: fetches what ReadSparseElements of each element range will read, at once; null without
+	// plans. For a remote file, one round of requests for several units.
+	std::shared_ptr<H5RawSource> PrefetchSparseElements(const MatrixLayout &layout,
+	                                                    const std::vector<std::pair<idx_t, idx_t>> &ranges);
+	bool IsRemote() const {
+		return is_remote;
+	}
 
 	// Rows [row_lo, row_hi) of a dense matrix, every column, row-major, as layout.value_type
 	void ReadDenseRows(const MatrixLayout &layout, idx_t row_lo, idx_t row_hi, std::vector<data_t> &values);
@@ -327,6 +347,27 @@ private:
 	}
 	// The connection this reader was opened for (logging only); readers live in its queries' state
 	ClientContext *log_context = nullptr;
+
+	// The file's bytes for reads past HDF5 (h5_chunk_reader.hpp), from any thread; null if they cannot be read so
+	// (a driver other than local files and the HTTP driver). Made by RawSource(), with HDF5's lock held.
+	std::shared_ptr<H5RawSource> raw_source;
+	bool raw_source_made = false;
+	H5RawSource *RawSource();
+	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time (the nodes stay in the
+	// HTTP driver's extent cache); found is false where they could not be read so (contiguous storage, or another
+	// index). With `layouts`, also each dataset's layout message (Kind::UNSUPPORTED if unread). With HDF5's lock held.
+	std::vector<std::vector<H5Chunk>> ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
+	                                                         std::vector<bool> &found,
+	                                                         std::vector<H5DatasetLayout> *layouts = nullptr);
+	// Remote files, before reading the categories of the categorical columns among `groups`: fetches the global
+	// heap collections that hold them, all at once. Their heap IDs are read and decoded past HDF5 first (through
+	// the extent cache, so that HDF5 then finds the chunk index and the chunks there too). With HDF5's lock held.
+	void PrefetchCategoryHeaps(const std::vector<std::string> &groups);
+	// Remote files, after the chunks of rows [row_lo, row_hi) (or of the listed rows [rows, rows_end) among them)
+	// are prefetched: fetches the global heap collections that hold those rows' strings in the columns with
+	// `strings` plans, all at once, decoding the heap IDs from the prefetched chunks. With HDF5's lock held.
+	void PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi, const idx_t *rows,
+	                         const idx_t *rows_end);
 
 	// Helper to set value in vector based on type
 	static void SetTypedValue(Vector &vec, idx_t row, double value);

@@ -1,0 +1,308 @@
+# name: test/sql/chunk_reader.test
+# description: X's data and indices read past HDF5 (src/h5_chunk_reader.cpp) match HDF5's reads for every storage
+# group: [sql]
+
+# variant: filters (gzip, shuffle, Fletcher-32, LZF), contiguous storage, chunks never written; and the variants it
+# leaves to HDF5 (big-endian, scale-offset, a non-zero fill value)
+
+require anndata
+
+# The references, read through HDF5
+statement ok
+SET anndata_chunk_reader = false;
+
+statement ok
+CREATE TABLE ref_x AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X');
+
+statement ok
+CREATE TABLE ref_gzip_shuffle AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle');
+
+statement ok
+CREATE TABLE ref_fletcher32 AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32');
+
+statement ok
+CREATE TABLE ref_lzf AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf');
+
+statement ok
+CREATE TABLE ref_contiguous AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous');
+
+statement ok
+CREATE TABLE ref_uint16 AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/uint16');
+
+statement ok
+CREATE TABLE ref_missing_chunks AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks');
+
+statement ok
+CREATE TABLE ref_big_endian AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian');
+
+statement ok
+CREATE TABLE ref_scale_offset AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/scale_offset');
+
+statement ok
+CREATE TABLE ref_fill_value AS SELECT obs_idx, var_idx, value::DOUBLE AS value
+FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fill_value');
+
+statement ok
+RESET anndata_chunk_reader;
+
+# Several threads, each decoding its units
+statement ok
+SET threads = 4;
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X') EXCEPT ALL SELECT * FROM ref_x)
+    UNION ALL
+    (SELECT * FROM ref_x EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_x WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_x WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'X', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle') EXCEPT ALL SELECT * FROM ref_gzip_shuffle)
+    UNION ALL
+    (SELECT * FROM ref_gzip_shuffle EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_gzip_shuffle WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_gzip_shuffle WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/gzip_shuffle', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32') EXCEPT ALL SELECT * FROM ref_fletcher32)
+    UNION ALL
+    (SELECT * FROM ref_fletcher32 EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_fletcher32 WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_fletcher32 WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fletcher32', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf') EXCEPT ALL SELECT * FROM ref_lzf)
+    UNION ALL
+    (SELECT * FROM ref_lzf EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_lzf WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_lzf WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous') EXCEPT ALL SELECT * FROM ref_contiguous)
+    UNION ALL
+    (SELECT * FROM ref_contiguous EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_contiguous WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_contiguous WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/contiguous', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/uint16') EXCEPT ALL SELECT * FROM ref_uint16)
+    UNION ALL
+    (SELECT * FROM ref_uint16 EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/uint16'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/uint16', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_uint16 WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_uint16 WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/uint16', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks') EXCEPT ALL SELECT * FROM ref_missing_chunks)
+    UNION ALL
+    (SELECT * FROM ref_missing_chunks EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_missing_chunks WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_missing_chunks WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian') EXCEPT ALL SELECT * FROM ref_big_endian)
+    UNION ALL
+    (SELECT * FROM ref_big_endian EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_big_endian WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_big_endian WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/big_endian', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/scale_offset') EXCEPT ALL SELECT * FROM ref_scale_offset)
+    UNION ALL
+    (SELECT * FROM ref_scale_offset EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/scale_offset'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/scale_offset', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_scale_offset WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_scale_offset WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/scale_offset', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fill_value') EXCEPT ALL SELECT * FROM ref_fill_value)
+    UNION ALL
+    (SELECT * FROM ref_fill_value EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fill_value'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fill_value', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299])
+     EXCEPT ALL SELECT * FROM ref_fill_value WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299))
+    UNION ALL
+    (SELECT * FROM ref_fill_value WHERE obs_idx IN (1, 2, 3, 50, 51, 52, 53, 150, 299)
+     EXCEPT ALL SELECT obs_idx, var_idx, value::DOUBLE FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fill_value', obs_idx := [1, 2, 3, 50, 51, 52, 53, 150, 299]))
+);
+----
+0
+
+# Every layer holds X's matrix, except where chunks were never written: zeros there (not emitted), or the fill
+# value 7 (HDF5 fills them)
+query II
+SELECT count(*), sum(value) FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/lzf');
+----
+2949	1445266.0
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_gzip_shuffle UNION ALL
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_fletcher32 UNION ALL
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_lzf UNION ALL
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_contiguous UNION ALL
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_uint16 UNION ALL
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_big_endian UNION ALL
+    SELECT * FROM ref_x EXCEPT ALL SELECT * FROM ref_scale_offset
+);
+----
+0
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/missing_chunks');
+----
+2757
+
+query II
+SELECT count(*), count(*) FILTER (WHERE value = 7) FROM anndata_scan_x_long('test/data/test_storage_variants.h5ad', matrix := 'layers/fill_value');
+----
+2949	193
+
+# A chunk whose checksum does not match is an error that says where
+statement error
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_corrupt_chunk.h5ad');
+----
+Corrupt chunk of '/X/data' at file offset
+
+statement error
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_corrupt_chunk.h5ad');
+----
+Fletcher-32 checksum mismatch
+
+statement ok
+SET anndata_chunk_reader = false;
+
+statement error
+SELECT count(*) FROM anndata_scan_x_long('test/data/test_corrupt_chunk.h5ad');
+----
+HDF5 error

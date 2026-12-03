@@ -505,7 +505,8 @@ local heaps, link and attribute messages) and fetches them level by level, each 
 
 Fetched ranges go to a separate extent cache in the HTTP driver (`PrefetchExtents`), not the block cache: a 1 MiB
 block per 4 KiB header would fetch mostly unrelated bytes and evict data blocks. Ranges within 64 KiB share a
-request, and 4 × `anndata_http_concurrency` small requests are in flight. Everything here only prefetches: a
+request, and 16 × `anndata_http_concurrency` small requests are in flight (4 × before the chunk reader, whose
+B-tree levels hold hundreds of nodes). Everything here only prefetches: a
 structure the parser does not know (dense fractal-heap groups, say) is skipped, and HDF5 still reads and checks
 everything itself, now mostly from memory.
 
@@ -525,6 +526,14 @@ A synthetic CELLxGENE-like file (400k cells, 130 categorical obs columns written
 
 With the 16 MiB prefetch at open turned off (it misses an obs region at the end of the file), the bind's
 requests take 1.5 s: six levels of about 100 ms each, plus HEAD and superblock.
+
+### Reads past HDF5
+
+The chunk reader (`h5_chunk_reader.cpp`, see `long-form-x-spec.md`) reads a remote file's chunks without HDF5's
+lock: `GetRemoteClient` hands it the file's `HttpClient` (under the lock, once), and `FetchRemoteRanges` fetches
+on a curl multi handle from a pool without the client's lock, so that the fetches of a scan's threads overlap.
+The bytes bypass the caches; ranges that did not arrive are read through `ReadRemoteRange`, which retries. The
+requests are logged like the others.
 
 ### Logging and statistics
 

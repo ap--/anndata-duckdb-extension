@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hdf5.h>
+#include <functional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -175,6 +176,23 @@ void SetRemoteReadaheadStreams(hid_t file, size_t streams);
 // Reads bytes of `file` through the HTTP driver's caches (fetching what they lack); false if another driver reads
 // it or the read failed. Call with HDF5's lock held.
 bool ReadRemoteRange(hid_t file, uint64_t offset, size_t size, void *buf);
+
+class HttpClient;
+
+// The HTTP driver's client of `file`, or nullptr if another driver reads it: for reads outside HDF5's calls, which
+// it serves from any thread for as long as `file` stays open. Call with HDF5's lock held.
+HttpClient *GetRemoteClient(hid_t file);
+
+// Fetches the (offset, size) ranges of the client's file concurrently, without HDF5's lock and past the driver's
+// caches, and calls arrived(index, data) for each that came back whole. The others are left to ReadRemoteRange.
+void FetchRemoteRanges(HttpClient &client, const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived);
+
+// Reads bytes through the client's caches, with retries, from any thread; false on failure (TakeLastReadFailure)
+bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf);
+
+// The range requests the client keeps in flight
+size_t RemoteConcurrency(HttpClient &client);
 
 // Takes (and forgets) the read failure the driver recorded on this thread; false if there is none
 bool TakeLastReadFailure(RemoteReadFailure &failure);

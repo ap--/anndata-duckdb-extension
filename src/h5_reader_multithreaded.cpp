@@ -1,6 +1,7 @@
 #include "include/h5_reader_multithreaded.hpp"
 #include "include/duckdb_compat.hpp"
 #include "include/h5_format.hpp"
+#include "include/h5_errors.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
@@ -1387,8 +1388,16 @@ void H5ReaderMultithreaded::IndexFrameColumns(const std::vector<FrameColumn *> &
 		if (!reader.Valid()) {
 			return;
 		}
-		std::vector<FrameColumn::ChunkIndex *> indexes;
-		std::vector<H5DatasetLayout> layouts;
+		// The datasets' object headers, then their continuation blocks, each in one batch (most are cached since
+		// PrepareFrameScan, but not all of a wide frame's need be)
+		struct Target {
+			FrameColumn *column;
+			hid_t dataset;
+			FrameColumn::ChunkIndex *index;
+			uint64_t address;
+		};
+		std::vector<Target> targets;
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
 		for (auto column : columns) {
 			for (auto dataset : {std::make_pair(column->data, &column->data_index),
 			                     std::make_pair(column->mask, &column->mask_index)}) {
@@ -1396,17 +1405,35 @@ void H5ReaderMultithreaded::IndexFrameColumns(const std::vector<FrameColumn *> &
 					continue;
 				}
 				auto address = H5ObjectHeaderAddress(dataset.first);
-				std::vector<H5HeaderMessage> messages;
-				H5DatasetLayout layout;
-				if (address == HADDR_UNDEF || !H5ReadObjectHeader(reader, address, messages) ||
-				    !H5ReadLayout(messages, reader.SizeofAddr(), reader.SizeofSize(), layout) ||
-				    layout.kind != H5DatasetLayout::Kind::CHUNKED_BTREE1 || layout.chunk_dims.size() != 2) {
-					continue;
+				if (address != HADDR_UNDEF) {
+					targets.push_back({column, dataset.first, dataset.second, address});
+					ranges.emplace_back(address, H5_HEADER_PREFETCH_SIZE);
 				}
-				dataset.second->chunk_rows = layout.chunk_dims[0];
-				indexes.push_back(dataset.second);
-				layouts.push_back(std::move(layout));
 			}
+		}
+		reader.Prefetch(ranges);
+		ranges.clear();
+		for (auto &target : targets) {
+			std::vector<H5HeaderMessage> messages;
+			H5ReadObjectHeader(reader, target.address, messages, &ranges);
+		}
+		reader.Prefetch(ranges);
+
+		std::vector<FrameColumn::ChunkIndex *> indexes;
+		std::vector<FrameColumn *> owners;
+		std::vector<H5DatasetLayout> layouts;
+		for (auto &target : targets) {
+			std::vector<H5HeaderMessage> messages;
+			H5DatasetLayout layout;
+			if (!H5ReadObjectHeader(reader, target.address, messages) ||
+			    !H5ReadLayout(messages, reader.SizeofAddr(), reader.SizeofSize(), layout) ||
+			    layout.kind != H5DatasetLayout::Kind::CHUNKED_BTREE1 || layout.chunk_dims.size() != 2) {
+				continue;
+			}
+			target.index->chunk_rows = layout.chunk_dims[0];
+			indexes.push_back(target.index);
+			owners.push_back(target.column);
+			layouts.push_back(std::move(layout));
 		}
 		std::vector<std::vector<H5Chunk>> chunks;
 		auto ok = H5ReadChunkIndexes(reader, layouts, chunks);
@@ -1414,10 +1441,101 @@ void H5ReaderMultithreaded::IndexFrameColumns(const std::vector<FrameColumn *> &
 			indexes[i]->valid = ok[i] && indexes[i]->chunk_rows > 0;
 			indexes[i]->chunks = std::move(chunks[i]);
 		}
+		// Datasets of variable-length strings: their elements as stored, for PrefetchStringHeaps
+		for (size_t i = 0; i < indexes.size(); i++) {
+			auto column = owners[i];
+			if (indexes[i] != &column->data_index || !indexes[i]->valid) {
+				continue;
+			}
+			hid_t type = H5Dget_type(column->data);
+			bool strings = type >= 0 && H5Tget_class(type) == H5T_STRING && H5Tis_variable_str(type) > 0;
+			if (type >= 0) {
+				H5Tclose(type);
+			}
+			auto plan = std::make_shared<H5ArrayPlan>();
+			if (strings && H5PlanStoredElements(column->data, column->frame_path + "/" + column->name,
+			                                    layouts[i].chunk_dims.back(), *plan, &indexes[i]->chunks)) {
+				column->strings = std::move(plan);
+			}
+		}
 	} catch (const std::exception &) {
 		// Only an optimization: the reads fetch what they need themselves
 	}
 }
+
+namespace {
+
+//! H5RawReader as an H5RawSource: what it reads stays in the HTTP driver's extent cache, for HDF5's own reads
+//! after it. With HDF5's lock held.
+class CachedRawSource : public H5RawSource {
+public:
+	explicit CachedRawSource(H5RawReader &reader_p) : reader(reader_p) {
+	}
+
+	void ReadRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+	                std::vector<std::vector<uint8_t>> &out) override {
+		reader.Prefetch(ranges);
+		out.resize(ranges.size());
+		for (idx_t i = 0; i < ranges.size(); i++) {
+			if (!reader.Read(ranges[i].first, ranges[i].second, out[i])) {
+				throw IOException("Could not read bytes %llu-%llu of a remote file", ranges[i].first,
+				                  ranges[i].first + ranges[i].second - 1);
+			}
+		}
+	}
+
+private:
+	H5RawReader &reader;
+};
+
+//! Adds the global heap collections that `count` variable-length elements, as stored, refer to: each is a length,
+//! then the heap ID (collection address, object index)
+void CollectHeapCollections(const uint8_t *elements, idx_t count, idx_t element_size, uint8_t sizeof_addr,
+                            std::vector<uint64_t> &collections) {
+	if (element_size < 8 + idx_t(sizeof_addr) || sizeof_addr > 8) {
+		return;
+	}
+	const uint64_t undefined = sizeof_addr == 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * sizeof_addr)) - 1;
+	for (idx_t i = 0; i < count; i++) {
+		uint64_t address = 0;
+		memcpy(&address, elements + i * element_size + 4, sizeof_addr);
+		if (address != 0 && address != undefined) {
+			collections.push_back(address);
+		}
+	}
+}
+
+//! Fetches global heap collections concurrently into the extent cache: the 4 KiB that HDF5 reads first (a
+//! collection's minimum size), then the rest of larger ones in a second round
+void PrefetchHeapCollections(H5RawReader &reader, std::vector<uint64_t> collections) {
+	std::sort(collections.begin(), collections.end());
+	collections.erase(std::unique(collections.begin(), collections.end()), collections.end());
+	constexpr uint64_t COLLECTION_PREFETCH = 4096;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.reserve(collections.size());
+	for (auto address : collections) {
+		ranges.emplace_back(address, COLLECTION_PREFETCH);
+	}
+	reader.Prefetch(ranges);
+	ranges.clear();
+	const auto sizeof_size = reader.SizeofSize();
+	std::vector<uint8_t> header;
+	for (auto address : collections) {
+		// "GCOL", version, 3 reserved bytes, then the collection's size
+		if (!reader.Read(address, 8 + sizeof_size, header) || memcmp(header.data(), "GCOL", 4) != 0) {
+			continue;
+		}
+		uint64_t size = 0;
+		memcpy(&size, header.data() + 8, MinValue<size_t>(sizeof_size, sizeof(size)));
+		if (size > COLLECTION_PREFETCH) {
+			// Whole, so that one extent holds HDF5's read of it
+			ranges.emplace_back(address, size);
+		}
+	}
+	reader.Prefetch(ranges);
+}
+
+} // namespace
 
 #ifndef DUCKDB_NO_REMOTE_VFD
 using ChunkRanges = std::vector<std::pair<uint64_t, uint64_t>>;
@@ -1501,6 +1619,7 @@ idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> 
 	CollectFrameChunks(columns, row_lo, row_hi, &ranges);
 	auto h5_lock = Lock();
 	PrefetchRemoteExtents(*file_handle, ranges);
+	PrefetchStringHeaps(columns, row_lo, row_hi, nullptr, nullptr);
 	return row_hi;
 #else
 	return row_max_hi;
@@ -1539,10 +1658,76 @@ idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> 
 	}
 	auto h5_lock = Lock();
 	PrefetchRemoteExtents(*file_handle, ranges);
+	PrefetchStringHeaps(columns, row_lo, row_hi, rows, unit_end);
 	return row_hi;
 #else
 	return row_max_hi;
 #endif
+}
+
+void H5ReaderMultithreaded::PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi,
+                                                const idx_t *rows, const idx_t *rows_end) {
+	H5RawReader reader(*file_handle);
+	if (!reader.Valid()) {
+		return;
+	}
+	// The elements to decode: the rows' range, or the chunks that hold listed rows, whole
+	struct Part {
+		const H5ArrayPlan *plan;
+		idx_t lo;
+		idx_t hi;
+	};
+	std::vector<Part> parts;
+	for (auto column : columns) {
+		if (!column->strings || column->strings->chunk_elements == 0) {
+			continue;
+		}
+		auto &plan = *column->strings;
+		idx_t hi = MinValue(row_hi, plan.length);
+		if (!rows) {
+			if (row_lo < hi) {
+				parts.push_back({&plan, row_lo, hi});
+			}
+			continue;
+		}
+		for (auto row = rows; row != rows_end && *row < hi; ++row) {
+			idx_t start = *row / plan.chunk_elements * plan.chunk_elements;
+			if (parts.empty() || parts.back().plan != &plan || parts.back().lo != start) {
+				parts.push_back({&plan, start, MinValue(start + plan.chunk_elements, plan.length)});
+			}
+		}
+	}
+	if (parts.empty()) {
+		return;
+	}
+	try {
+		std::vector<std::vector<uint8_t>> elements(parts.size());
+		std::vector<H5ArrayRead> reads;
+		for (idx_t i = 0; i < parts.size(); i++) {
+			elements[i].resize((parts[i].hi - parts[i].lo) * parts[i].plan->element_size);
+			reads.push_back({parts[i].plan, parts[i].lo, parts[i].hi, PhysicalType::UINT8, elements[i].data()});
+		}
+		CachedRawSource source(reader);
+		H5ReadArrays(reads, source);
+		std::vector<uint64_t> collections;
+		for (idx_t i = 0; i < parts.size(); i++) {
+			auto element_size = parts[i].plan->element_size;
+			if (!rows) {
+				CollectHeapCollections(elements[i].data(), parts[i].hi - parts[i].lo, element_size, reader.SizeofAddr(),
+				                       collections);
+				continue;
+			}
+			for (auto row = std::lower_bound(rows, rows_end, parts[i].lo); row != rows_end && *row < parts[i].hi;
+			     ++row) {
+				CollectHeapCollections(elements[i].data() + (*row - parts[i].lo) * element_size, 1, element_size,
+				                       reader.SizeofAddr(), collections);
+			}
+		}
+		PrefetchHeapCollections(reader, std::move(collections));
+	} catch (const std::exception &) {
+		// Only an optimization: HDF5 reads what it needs itself
+		ClearRemoteReadError();
+	}
 }
 
 H5ReaderMultithreaded::FrameColumn::~FrameColumn() {
@@ -1842,9 +2027,84 @@ void H5ReaderMultithreaded::PrepareFrameScan(const std::string &frame_path,
 		}
 	}
 	PrefetchMemberHeaders(groups);
+	PrefetchCategoryHeaps(groups);
 #ifndef DUCKDB_NO_REMOTE_VFD
 	SetRemoteReadaheadStreams(*file_handle, streams);
 #endif
+}
+
+void H5ReaderMultithreaded::PrefetchCategoryHeaps(const std::vector<std::string> &groups) {
+	H5RawReader reader(*file_handle);
+	if (!reader.Valid()) {
+		return;
+	}
+	// The groups' categories that are variable-length strings
+	std::vector<hid_t> datasets;
+	std::vector<std::string> paths;
+	for (auto &group : groups) {
+		auto path = group + "/categories";
+		if (H5Lexists(*file_handle, path.c_str(), H5P_DEFAULT) <= 0) {
+			continue;
+		}
+		hid_t dataset = H5Dopen2(*file_handle, path.c_str(), H5P_DEFAULT);
+		if (dataset < 0) {
+			continue;
+		}
+		hid_t type = H5Dget_type(dataset);
+		bool strings = type >= 0 && H5Tget_class(type) == H5T_STRING && H5Tis_variable_str(type) > 0;
+		if (type >= 0) {
+			H5Tclose(type);
+		}
+		if (strings) {
+			datasets.push_back(dataset);
+			paths.push_back(path);
+		} else {
+			H5Dclose(dataset);
+		}
+	}
+	try {
+		std::vector<bool> found;
+		std::vector<H5DatasetLayout> layouts;
+		auto chunks = ReadRemoteChunkIndexes(datasets, found, &layouts);
+		// Their elements as stored: a length, then the heap ID (collection address, object index)
+		std::vector<H5ArrayPlan> plans(datasets.size());
+		std::vector<std::vector<uint8_t>> elements(datasets.size());
+		std::vector<H5ArrayRead> reads;
+		for (idx_t i = 0; i < datasets.size(); i++) {
+			idx_t element_size = 0;
+			if (layouts[i].kind == H5DatasetLayout::Kind::CHUNKED_BTREE1 && found[i] &&
+			    !layouts[i].chunk_dims.empty()) {
+				element_size = layouts[i].chunk_dims.back();
+			} else if (layouts[i].kind == H5DatasetLayout::Kind::CONTIGUOUS) {
+				H5DataspaceHandle space(datasets[i]);
+				auto length = H5Sget_simple_extent_npoints(space.get());
+				element_size = length > 0 ? layouts[i].size / static_cast<uint64_t>(length) : 0;
+			}
+			if (!H5PlanStoredElements(datasets[i], paths[i], element_size, plans[i], found[i] ? &chunks[i] : nullptr)) {
+				continue;
+			}
+			elements[i].resize(plans[i].length * element_size);
+			reads.push_back({&plans[i], 0, plans[i].length, PhysicalType::UINT8, elements[i].data()});
+		}
+		CachedRawSource source(reader);
+		H5ReadArrays(reads, source);
+
+		std::vector<uint64_t> collections;
+		for (idx_t i = 0; i < datasets.size(); i++) {
+			auto element_size = plans[i].element_size;
+			if (element_size > 0) {
+				CollectHeapCollections(elements[i].data(), elements[i].size() / element_size, element_size,
+				                       reader.SizeofAddr(), collections);
+			}
+		}
+		PrefetchHeapCollections(reader, std::move(collections));
+	} catch (const std::exception &) {
+		// Only an optimization: HDF5 reads what it needs itself
+		ClearRemoteReadError();
+	}
+	for (auto dataset : datasets) {
+		H5Dclose(dataset);
+	}
 }
 
 void H5ReaderMultithreaded::ReadVarColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count) {

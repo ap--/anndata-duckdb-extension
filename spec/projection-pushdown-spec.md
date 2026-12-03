@@ -195,6 +195,26 @@ link (191 MB file, obs after X): 2 categorical columns 9.1 s → 3.1 s, the two 
 all 136 columns 9.4 s → 9.5 s. Reading all columns is still dominated by the global heap collections of each
 column's categories, one round trip each, which only decoding the chunks outside HDF5 can find in advance.
 
+### Categories and strings: their global heap collections up front
+
+A variable-length string is stored as a heap ID (a global heap collection's address and an index), so HDF5
+finds where a column's strings are only after it has inflated the chunk that holds the IDs. Remotely each
+categorical column's categories therefore cost one or two round trips in turn (`OpenFrameColumn`), and a
+string column's units a chain of 1 MiB block reads. With the chunk reader (`h5_chunk_reader.cpp`):
+
+- **Categories** (`PrefetchCategoryHeaps`, from `PrepareFrameScan`): the projected categorical columns'
+  `categories` datasets are planned, their chunk indexes and chunks read through the extent cache (where HDF5
+  finds them after), their heap IDs decoded, and every collection they name fetched in one round.
+- **String columns** (`PrefetchStringHeaps`, from `PrefetchFrameRows`): after a unit's chunks are prefetched,
+  the string columns' chunks among them are decoded and the collections of the unit's rows (or listed rows)
+  fetched in one round.
+- A collection larger than its first 4 KiB is prefetched whole, in a second round, so that one extent holds
+  HDF5's read of it.
+
+400k cells × 130 categorical columns over a 90 ms link: 20 columns 3.2 s → 2.1 s, all columns 8.5 s → 5.0 s,
+the `_index` and `observation_joinid` string columns 2.6 s → 2.0 s, `DESCRIBE` 1.7 s → 1.2 s (with 16 × the
+request concurrency for the bind's small requests).
+
 ### Filters and `obs_idx :=` in the obs/var scan
 
 A CELLxGENE query rarely wants every cell: `WHERE cell_type = '...'`, `WHERE is_primary_data`, or the cells of

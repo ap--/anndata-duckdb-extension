@@ -16,6 +16,7 @@
 #include <ctime>
 #include <deque>
 #include <list>
+#include <functional>
 #include <map>
 #include <chrono>
 #include <cmath>
@@ -672,6 +673,9 @@ public:
 		if (multi_) {
 			curl_multi_cleanup(multi_);
 		}
+		for (auto multi : idle_multis_) {
+			curl_multi_cleanup(multi);
+		}
 		if (curl_) {
 			curl_easy_cleanup(curl_);
 		}
@@ -961,7 +965,7 @@ public:
 	// number of round trips is what costs. Called by the reader, under HDF5's lock, before the HDF5 calls that read
 	// those ranges one by one.
 	static constexpr uint64_t EXTENT_GAP = uint64_t(64) * 1024;
-	static constexpr size_t EXTENT_CONCURRENCY = 4;
+	static constexpr size_t EXTENT_CONCURRENCY = 16;
 	void PrefetchExtents(std::vector<std::pair<uint64_t, uint64_t>> ranges) {
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		std::vector<std::pair<uint64_t, uint64_t>> needed;
@@ -1054,6 +1058,47 @@ private:
 				return;
 			}
 		}
+		FetchWith(multi_, requests, max_in_flight, arrived);
+	}
+
+public:
+	// As FetchConcurrently, but without the client's lock during the transfers, on a multi handle of its own taken
+	// from a pool (so that its connections are reused by later calls): for reads outside HDF5's calls, so that the
+	// fetches of several threads overlap. The bytes bypass the caches.
+	template <class ARRIVED>
+	void FetchDirect(const std::vector<std::pair<uint64_t, uint64_t>> &requests, ARRIVED &&arrived) {
+		if (requests.empty()) {
+			return;
+		}
+		CURLM *multi = nullptr;
+		{
+			std::lock_guard<std::recursive_mutex> guard(mutex_);
+			if (!idle_multis_.empty()) {
+				multi = idle_multis_.back();
+				idle_multis_.pop_back();
+			}
+		}
+		if (!multi) {
+			multi = curl_multi_init();
+			if (!multi) {
+				return;
+			}
+		}
+		FetchWith(multi, requests, config_.concurrency, arrived);
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		idle_multis_.push_back(multi);
+	}
+
+	size_t GetConcurrency() const {
+		return config_.concurrency;
+	}
+
+private:
+	// The transfers of FetchConcurrently and FetchDirect on `multi`. Touches only what does not change after
+	// Open() and atomic counters, so that it may run without the client's lock.
+	template <class ARRIVED>
+	void FetchWith(CURLM *multi, const std::vector<std::pair<uint64_t, uint64_t>> &requests, size_t max_in_flight,
+	               ARRIVED &&arrived) {
 		struct Transfer {
 			CURL *easy = nullptr;
 			size_t index = 0;
@@ -1093,12 +1138,12 @@ private:
 				transfer->range = std::to_string(offset) + "-" + std::to_string(last);
 				curl_easy_setopt(easy, CURLOPT_RANGE, transfer->range.c_str());
 			}
-			curl_multi_add_handle(multi_, easy);
+			curl_multi_add_handle(multi, easy);
 			transfers.push_back(std::move(transfer));
 			active++;
 		};
 		auto finish = [&](Transfer &transfer) {
-			curl_multi_remove_handle(multi_, transfer.easy);
+			curl_multi_remove_handle(multi, transfer.easy);
 			curl_easy_cleanup(transfer.easy);
 			transfer.easy = nullptr;
 			if (transfer.headers) {
@@ -1113,11 +1158,11 @@ private:
 		}
 		while (active > 0) {
 			int running = 0;
-			if (curl_multi_perform(multi_, &running) != CURLM_OK) {
+			if (curl_multi_perform(multi, &running) != CURLM_OK) {
 				break;
 			}
 			int queued = 0;
-			while (CURLMsg *message = curl_multi_info_read(multi_, &queued)) {
+			while (CURLMsg *message = curl_multi_info_read(multi, &queued)) {
 				if (message->msg != CURLMSG_DONE) {
 					continue;
 				}
@@ -1139,7 +1184,7 @@ private:
 					start_next();
 				}
 			}
-			if (active > 0 && curl_multi_wait(multi_, nullptr, 0, 1000, nullptr) != CURLM_OK) {
+			if (active > 0 && curl_multi_wait(multi, nullptr, 0, 1000, nullptr) != CURLM_OK) {
 				break;
 			}
 		}
@@ -1152,7 +1197,8 @@ private:
 
 	// Extent cache: ranges fetched by PrefetchExtents(), by start offset, evicted least recently used first beyond
 	// ExtentBudget(). A read that an extent serves, or a prefetch that finds one already there, counts as a use: a
-	// wide frame's prefetches would otherwise evict the headers fetched for it before HDF5 reads them.
+	// wide frame's prefetches would otherwise evict the headers and B-tree nodes fetched for it before HDF5 reads
+	// them.
 	struct Extent {
 		std::vector<uint8_t> data;
 		std::list<uint64_t>::iterator order;
@@ -1692,6 +1738,8 @@ private:
 	char error_buffer_[CURL_ERROR_SIZE];
 	// Kept across PrefetchRanges() calls so its connections are reused
 	CURLM *multi_ = nullptr;
+	// FetchDirect()'s multi handles between calls
+	std::vector<CURLM *> idle_multis_;
 	std::string url_;
 	H5FD_http_fapl_t config_ {};
 	uint64_t file_size_;
@@ -2072,6 +2120,26 @@ bool ReadRemoteRange(hid_t file, uint64_t offset, size_t size, void *buf) {
 		return false;
 	}
 	return client->Read(buf, static_cast<size_t>(offset), size);
+}
+
+HttpClient *GetRemoteClient(hid_t file) {
+	return GetHttpClient(file);
+}
+
+void FetchRemoteRanges(HttpClient &client, const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived) {
+	client.FetchDirect(ranges, arrived);
+}
+
+bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf) {
+	if (offset + size > client.GetFileSize()) {
+		return false;
+	}
+	return client.Read(buf, static_cast<size_t>(offset), size);
+}
+
+size_t RemoteConcurrency(HttpClient &client) {
+	return client.GetConcurrency();
 }
 
 hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {

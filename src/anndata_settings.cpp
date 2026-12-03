@@ -90,6 +90,12 @@ void RegisterAnndataSettings(DBConfig &config) {
 	config.AddExtensionOption("anndata_debug_frame_unit_rows",
 	                          "For testing: rows per unit of an obs/var scan (0: the default, 65536).",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption(
+	    "anndata_chunk_reader",
+	    "Read X's data and indices by fetching and decoding their chunks outside HDF5, so that "
+	    "threads read in parallel (deflate, shuffle, Fletcher-32 and LZF; other filters go through "
+	    "HDF5). false reads everything through HDF5.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption(REMOTE_IO_SETTING,
 	                          "How the anndata extension reads remote .h5ad files: 'curl' (its own HTTP/S3 client, the "
 	                          "default) or 'duckdb' (DuckDB's file system, so httpfs's settings, secrets, logging and "

@@ -164,6 +164,7 @@ set(EXTENSION_SOURCES
     src/anndata_settings.cpp
     src/anndata_storage.cpp
     src/anndata_x_long.cpp
+    src/h5_chunk_reader.cpp
     src/h5_errors.cpp
     src/h5_format.cpp
     src/h5_matrix_layout.cpp
@@ -180,6 +181,15 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 # Link HDF5 libraries using modern CMake
 target_link_libraries(${EXTENSION_NAME} ${HDF5_LIBRARIES})
 target_link_libraries(${LOADABLE_EXTENSION_NAME} ${HDF5_LIBRARIES})
+
+# zlib inflates the chunks the chunk reader (src/h5_chunk_reader.cpp) decodes
+# past HDF5. HDF5 depends on it already; WASM builds link libz.a above and read
+# through HDF5 only.
+if(NOT EMSCRIPTEN AND NOT CLANG_TIDY)
+  find_package(ZLIB REQUIRED)
+  target_link_libraries(${EXTENSION_NAME} ZLIB::ZLIB)
+  target_link_libraries(${LOADABLE_EXTENSION_NAME} ZLIB::ZLIB)
+endif()
 
 # Link CURL and OpenSSL for remote file access
 if(NOT EMSCRIPTEN
