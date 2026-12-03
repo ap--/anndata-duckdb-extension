@@ -2,6 +2,7 @@
 
 #include <hdf5.h>
 #include "h5_errors.hpp"
+#include <cstring>
 #include <string>
 #include <stdexcept>
 #include <vector>
