@@ -17,7 +17,7 @@ per cell, one `DOUBLE` column per gene. That breaks down at atlas scale:
 
 ```sql
 anndata_scan_x_long(path [, matrix := 'X'])
-anndata_scan_x_long(path [, matrix := 'X'], obs_idx := LIST)
+anndata_scan_x_long(path [, matrix := 'X'], obs_idx := LIST | MAP(VARCHAR, LIST))
 ```
 
 | Column | Type | |
@@ -49,6 +49,28 @@ SELECT * FROM anndata_scan_x_long('f.h5ad', matrix := 'raw', obs_idx := getvaria
 ```
 
 A prepared statement (`obs_idx := ?`) works the same way from Python.
+
+### Different cells in each file
+
+A list applies to every file of a glob. An atlas selects different cells in each file, which took a query (or a
+process) per file. `obs_idx` also takes a MAP from file to cells (`ObsIdxSelection`, shared with
+`anndata_scan_obs`):
+
+- A key is a file's path as globbed, or its name (`anndata_scan_obs`'s `_file_name`), which must then be unique
+  among the scan's files. A key that matches no file is an error.
+- Files without a key give no cells, and are not even opened at bind (a remote glob of hundreds of files binds
+  only the selected ones). `_file_name` stays.
+- The parameter is typed `ANY` and checked at bind: a list, a map, or `NULL`.
+
+```sql
+SET VARIABLE t_cells = (
+    SELECT map(list(file), list(cells)) FROM (
+        SELECT _file_name AS file, list(obs_idx) AS cells FROM anndata_scan_obs('atlas/*.h5ad')
+        WHERE cell_type ILIKE '%T cell%' AND is_primary_data = 'True' GROUP BY ALL));
+SELECT * FROM anndata_scan_x_long('atlas/*.h5ad', matrix := 'raw', obs_idx := getvariable('t_cells'));
+```
+
+One scan then keeps the link busy across files: units of all files are claimed in turn by the scan's threads.
 
 ### WHERE filters on `obs_idx`
 

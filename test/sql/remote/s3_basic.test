@@ -350,6 +350,16 @@ SELECT count(*) FROM (
 ----
 0
 
+# Test 21: a glob with different cells in each file (obs_idx := MAP), by file name
+query II
+SELECT split_part(_file_name, '/', -1) AS file, list(DISTINCT obs_idx ORDER BY obs_idx)
+FROM anndata_scan_x_long('s3://data/wildcard_sample*.h5ad',
+                         obs_idx := MAP {'wildcard_sample1.h5ad': [0], 'wildcard_sample3.h5ad': [5, 6]})
+GROUP BY ALL ORDER BY ALL;
+----
+wildcard_sample1.h5ad	[0]
+wildcard_sample3.h5ad	[5, 6]
+
 # =============================================================================
 # Final cleanup
 # =============================================================================

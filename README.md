@@ -347,6 +347,19 @@ SELECT * FROM anndata_scan_x_long('data.h5ad', matrix := 'layers/counts') WHERE 
 `obs_idx := NULL` (for example `list()` over zero matching cells) reads no cells. With a glob, a `_file_name`
 column is added and `obs_idx` counts within each file.
 
+Across many files, a MAP from file to cells selects different cells in each, in one scan. Keys are a file's path
+or its name (as in `anndata_scan_obs`'s `_file_name`); files without a key are not read:
+
+```sql
+SET VARIABLE t_cells = (
+    SELECT map(list(file), list(cells)) FROM (
+        SELECT _file_name AS file, list(obs_idx) AS cells
+        FROM anndata_scan_obs('atlas/*.h5ad')
+        WHERE cell_type ILIKE '%T cell%' AND is_primary_data = 'True'
+        GROUP BY ALL));
+SELECT * FROM anndata_scan_x_long('atlas/*.h5ad', matrix := 'raw', obs_idx := getvariable('t_cells'));
+```
+
 #### Dimensional Reductions (obsm/varm)
 
 ```sql

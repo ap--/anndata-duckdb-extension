@@ -41,9 +41,9 @@ struct XLongBindData : public TableFunctionData {
 	LogicalType value_type;
 	idx_t estimated_rows = 0;
 
-	//! Rows from the obs_idx parameter (sorted, unique); bind checked they exist in every file
+	//! Rows from the obs_idx parameter, per file; bind checked they exist in their files
 	bool has_obs_idx = false;
-	vector<idx_t> obs_idx;
+	ObsIdxSelection obs_idx;
 
 	//! Rows that the WHERE filters on obs_idx pushed into this scan can still match: [hint_lo, hint_hi), and
 	//! the listed hint_rows if has_hint_rows. They only narrow what is read; DuckDB applies the filters anyway.
@@ -114,20 +114,20 @@ static unique_ptr<FunctionData> XLongBind(ClientContext &context, TableFunctionB
 	if (obs_param != input.named_parameters.end()) {
 		// NULL selects no cells, as obs_idx = ANY(NULL) would
 		result->has_obs_idx = true;
-		const vector<Value> none;
-		const auto &entries = obs_param->second.IsNull() ? none : ListValue::GetChildren(obs_param->second);
-		for (auto &entry : entries) {
-			if (entry.IsNull()) {
-				continue;
+		result->obs_idx = ParseObsIdxSelection(obs_param->second, result->files);
+		if (result->obs_idx.per_file) {
+			// Only the files with cells to read: the others are not even opened
+			vector<string> files;
+			vector<vector<idx_t>> file_rows;
+			for (idx_t i = 0; i < result->files.size(); i++) {
+				if (!result->obs_idx.file_rows[i].empty()) {
+					files.push_back(result->files[i]);
+					file_rows.push_back(std::move(result->obs_idx.file_rows[i]));
+				}
 			}
-			auto row = entry.GetValue<int64_t>();
-			if (row < 0) {
-				throw InvalidInputException("obs_idx must not be negative, got %lld", row);
-			}
-			result->obs_idx.push_back(static_cast<idx_t>(row));
+			result->files = std::move(files);
+			result->obs_idx.file_rows = std::move(file_rows);
 		}
-		std::sort(result->obs_idx.begin(), result->obs_idx.end());
-		result->obs_idx.erase(std::unique(result->obs_idx.begin(), result->obs_idx.end()), result->obs_idx.end());
 	}
 
 	for (idx_t i = 0; i < result->files.size(); i++) {
@@ -137,19 +137,27 @@ static unique_ptr<FunctionData> XLongBind(ClientContext &context, TableFunctionB
 			throw InvalidInputException("File is not a valid AnnData file: " + file);
 		}
 		auto layout = reader->GetMatrixLayout(result->matrix_path);
-		if (result->has_obs_idx && !result->obs_idx.empty() && result->obs_idx.back() >= layout.n_obs) {
-			throw InvalidInputException("obs_idx %llu is out of range: %s has %llu cells", result->obs_idx.back(), file,
-			                            layout.n_obs);
+		if (result->has_obs_idx) {
+			auto &listed = result->obs_idx.RowsOf(i);
+			if (!listed.empty() && listed.back() >= layout.n_obs) {
+				throw InvalidInputException("obs_idx %llu is out of range: %s has %llu cells", listed.back(), file,
+				                            layout.n_obs);
+			}
 		}
 		result->value_type = i == 0 ? layout.value_type : CombineValueTypes(result->value_type, layout.value_type);
 		idx_t rows = layout.n_elements;
 		if (result->has_obs_idx && layout.n_obs > 0) {
-			rows = static_cast<idx_t>(static_cast<double>(rows) * static_cast<double>(result->obs_idx.size()) /
-			                          static_cast<double>(layout.n_obs));
+			rows =
+			    static_cast<idx_t>(static_cast<double>(rows) * static_cast<double>(result->obs_idx.RowsOf(i).size()) /
+			                       static_cast<double>(layout.n_obs));
 		}
 		result->estimated_rows += rows;
 	}
 
+	if (result->files.empty()) {
+		// A map without cells for any file: nothing is read, and no file says what the values are
+		result->value_type = LogicalType::FLOAT;
+	}
 	if (result->multi_file) {
 		names.emplace_back("_file_name");
 		return_types.emplace_back(LogicalType::VARCHAR);
@@ -485,10 +493,11 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 		file->all_rows = false;
 		vector<idx_t> listed;
 		if (bind_data.has_obs_idx && bind_data.has_hint_rows) {
-			std::set_intersection(bind_data.obs_idx.begin(), bind_data.obs_idx.end(), bind_data.hint_rows.begin(),
-			                      bind_data.hint_rows.end(), std::back_inserter(listed));
+			auto &rows = bind_data.obs_idx.RowsOf(file_idx);
+			std::set_intersection(rows.begin(), rows.end(), bind_data.hint_rows.begin(), bind_data.hint_rows.end(),
+			                      std::back_inserter(listed));
 		} else {
-			listed = bind_data.has_obs_idx ? bind_data.obs_idx : bind_data.hint_rows;
+			listed = bind_data.has_obs_idx ? bind_data.obs_idx.RowsOf(file_idx) : bind_data.hint_rows;
 		}
 		for (auto row : listed) {
 			if (row >= lo && row < hi) {
@@ -840,7 +849,10 @@ static InsertionOrderPreservingMap<string> XLongToString(TableFunctionToStringIn
 	result["Matrix"] = bind_data.matrix_path;
 	string rows;
 	if (bind_data.has_obs_idx || bind_data.has_hint_rows) {
-		idx_t listed = bind_data.has_obs_idx ? bind_data.obs_idx.size() : bind_data.hint_rows.size();
+		// Per file for a list; over all files for a map
+		idx_t listed = !bind_data.has_obs_idx       ? bind_data.hint_rows.size()
+		               : bind_data.obs_idx.per_file ? bind_data.obs_idx.Total(bind_data.files.size())
+		                                            : bind_data.obs_idx.rows.size();
 		if (bind_data.has_obs_idx && bind_data.has_hint_rows) {
 			listed = MinValue<idx_t>(listed, bind_data.hint_rows.size());
 		}
@@ -871,7 +883,8 @@ TableFunction GetAnndataScanXLongFunction(bool with_obs_idx) {
 	if (with_obs_idx) {
 		// A separate overload without a default, because a default is bound like a passed value: an omitted
 		// obs_idx (every row) and a NULL one (no rows, e.g. list() over zero matching cells) must differ
-		function.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::LIST(LogicalType::BIGINT));
+		// A list of cells, or a MAP from file to its cells (ObsIdxSelection)
+		function.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::ANY);
 	}
 	return function;
 }

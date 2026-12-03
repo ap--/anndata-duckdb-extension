@@ -35,6 +35,7 @@ namespace {
 struct FrameScanFile {
 	string path;
 	string file_name; // _file_name
+	idx_t file_idx = 0;
 	idx_t n_rows = 0;
 	unique_ptr<H5ReaderMultithreaded> reader;
 	//! Per output column; nullptr for _file_name, virtual columns and columns this file lacks
@@ -205,6 +206,7 @@ static shared_ptr<FrameScanFile> OpenFrameFile(ClientContext &context, const Ann
 	auto file = make_shared_ptr<FrameScanFile>();
 	file->path = bind_data.is_multi_file ? bind_data.file_paths[file_idx] : bind_data.file_path;
 	file->file_name = GlobHandler::GetBaseName(file->path);
+	file->file_idx = file_idx;
 	file->n_rows =
 	    bind_data.is_multi_file ? bind_data.harmonized_schema.file_row_counts[file_idx] : bind_data.row_count;
 	file->reader = CreateH5Reader(context, file->path);
@@ -277,9 +279,9 @@ static bool ClaimUnit(ClientContext &context, const AnndataBindData &bind_data, 
 		}
 		if (bind_data.has_obs_idx) {
 			// Start the next unit at the next listed row
-			auto next = std::lower_bound(bind_data.obs_idx.begin(), bind_data.obs_idx.end(), gstate.next_row);
-			gstate.next_row =
-			    next == bind_data.obs_idx.end() ? gstate.file->n_rows : MinValue(*next, gstate.file->n_rows);
+			auto &listed = bind_data.obs_idx.RowsOf(gstate.file->file_idx);
+			auto next = std::lower_bound(listed.begin(), listed.end(), gstate.next_row);
+			gstate.next_row = next == listed.end() ? gstate.file->n_rows : MinValue(*next, gstate.file->n_rows);
 		}
 		if (gstate.next_row < gstate.file->n_rows) {
 			state.file = gstate.file;
@@ -312,7 +314,7 @@ static void PrefetchColumns(const AnndataBindData &bind_data, FrameScanFile &fil
 		end = file.reader->PrefetchFrameRows(columns, state.rows.data(), state.rows.size(), state.row_hi, state.row_lo,
 		                                     state.row_hi, file.n_rows, PREFETCH_BYTES);
 	} else {
-		auto &listed = bind_data.obs_idx;
+		auto &listed = bind_data.obs_idx.RowsOf(file.file_idx);
 		auto first = std::lower_bound(listed.begin(), listed.end(), state.row_lo);
 		end = file.reader->PrefetchFrameRows(columns, listed.data() + (first - listed.begin()),
 		                                     static_cast<idx_t>(listed.end() - first), file.n_rows, state.row_lo,
@@ -339,8 +341,9 @@ static void LoadUnit(const AnndataBindData &bind_data, const vector<column_t> &c
 	bool filtered = false;
 	state.rows.clear();
 	if (bind_data.has_obs_idx) {
-		auto first = std::lower_bound(bind_data.obs_idx.begin(), bind_data.obs_idx.end(), state.row_lo);
-		auto last = std::lower_bound(first, bind_data.obs_idx.end(), state.row_hi);
+		auto &listed = bind_data.obs_idx.RowsOf(file.file_idx);
+		auto first = std::lower_bound(listed.begin(), listed.end(), state.row_lo);
+		auto last = std::lower_bound(first, listed.end(), state.row_hi);
 		state.rows.assign(first, last);
 	}
 
@@ -575,7 +578,8 @@ static InsertionOrderPreservingMap<string> FrameScanToString(TableFunctionToStri
 		result["Filtered Columns"] = StringUtil::Join(names, ", ");
 	}
 	if (bind_data.has_obs_idx) {
-		result["Rows Read"] = std::to_string(bind_data.obs_idx.size()) + " listed";
+		idx_t files = bind_data.is_multi_file ? bind_data.file_paths.size() : 1;
+		result["Rows Read"] = std::to_string(bind_data.obs_idx.Total(files)) + " listed";
 	}
 	return result;
 }
@@ -591,7 +595,7 @@ static unique_ptr<NodeStatistics> FrameScanCardinality(ClientContext &context, c
 	auto &bind_data = bind_data_p->Cast<AnndataBindData>();
 	if (bind_data.has_obs_idx) {
 		idx_t files = bind_data.is_multi_file ? bind_data.file_paths.size() : 1;
-		return make_uniq<NodeStatistics>(bind_data.obs_idx.size() * files, bind_data.obs_idx.size() * files);
+		return make_uniq<NodeStatistics>(bind_data.obs_idx.Total(files), bind_data.obs_idx.Total(files));
 	}
 	return make_uniq<NodeStatistics>(bind_data.row_count, bind_data.row_count);
 }

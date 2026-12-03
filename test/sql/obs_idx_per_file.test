@@ -1,0 +1,107 @@
+# name: test/sql/obs_idx_per_file.test
+# description: obs_idx := MAP {file: [cells]} selects different cells in each file of a glob
+# group: [sql]
+
+require anndata
+
+# Keys are a file's path or its name (_file_name of anndata_scan_obs); files without a key give no cells
+query II
+SELECT obs_idx, count(*) > 0 FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad',
+    obs_idx := MAP {'wildcard_sample1.h5ad': [0, 3], 'test/data/wildcard_sample3.h5ad': [5, 6]})
+GROUP BY ALL ORDER BY ALL;
+----
+0	true
+5	true
+6	true
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad',
+         obs_idx := MAP {'wildcard_sample1.h5ad': [0, 3], 'test/data/wildcard_sample3.h5ad': [5, 6]})
+     EXCEPT ALL
+     (SELECT 'test/data/wildcard_sample1.h5ad', * FROM anndata_scan_x_long('test/data/wildcard_sample1.h5ad', obs_idx := [0, 3])
+      UNION ALL
+      SELECT 'test/data/wildcard_sample3.h5ad', * FROM anndata_scan_x_long('test/data/wildcard_sample3.h5ad', obs_idx := [5, 6])))
+    UNION ALL
+    ((SELECT 'test/data/wildcard_sample1.h5ad', * FROM anndata_scan_x_long('test/data/wildcard_sample1.h5ad', obs_idx := [0, 3])
+      UNION ALL
+      SELECT 'test/data/wildcard_sample3.h5ad', * FROM anndata_scan_x_long('test/data/wildcard_sample3.h5ad', obs_idx := [5, 6]))
+     EXCEPT ALL
+     SELECT * FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad',
+         obs_idx := MAP {'wildcard_sample1.h5ad': [0, 3], 'test/data/wildcard_sample3.h5ad': [5, 6]}))
+);
+----
+0
+
+query II
+SELECT _file_name, list(obs_idx ORDER BY obs_idx) FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad',
+    obs_idx := MAP {'wildcard_sample2.h5ad': [2, 1, 1], 'wildcard_sample3.h5ad': [19]})
+GROUP BY ALL ORDER BY ALL;
+----
+wildcard_sample2.h5ad	[1, 2]
+wildcard_sample3.h5ad	[19]
+
+# The atlas workflow: cells chosen per file from obs, then their counts in one scan
+statement ok
+SET VARIABLE cells = (
+    SELECT map(list(file), list(cells)) FROM (
+        SELECT _file_name AS file, list(obs_idx) AS cells
+        FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad')
+        WHERE obs_idx % 3 = _file_name[16]::INTEGER
+        GROUP BY ALL));
+
+query I
+SELECT count(*) FROM (
+    (SELECT * EXCLUDE (_file_name), split_part(_file_name, '/', -1) AS file
+     FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := getvariable('cells'))
+     EXCEPT ALL
+     SELECT * EXCLUDE (_file_name), split_part(_file_name, '/', -1) AS file
+     FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad')
+     WHERE obs_idx % 3 = split_part(_file_name, '/', -1)[16]::INTEGER)
+    UNION ALL
+    (SELECT * EXCLUDE (_file_name), split_part(_file_name, '/', -1) AS file
+     FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad')
+     WHERE obs_idx % 3 = split_part(_file_name, '/', -1)[16]::INTEGER
+     EXCEPT ALL
+     SELECT * EXCLUDE (_file_name), split_part(_file_name, '/', -1) AS file
+     FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := getvariable('cells')))
+);
+----
+0
+
+# An empty map, or NULL, reads no cells
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := MAP {});
+----
+0
+
+query I
+SELECT count(*) FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', obs_idx := MAP {});
+----
+0
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := NULL);
+----
+0
+
+# Each file's cells must exist in it
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := MAP {'wildcard_sample2.h5ad': [20]});
+----
+obs_idx 20 is out of range: test/data/wildcard_sample2.h5ad has 20 cells
+
+statement error
+SELECT * FROM anndata_scan_obs('test/data/wildcard_sample*.h5ad', obs_idx := MAP {'wildcard_sample2.h5ad': [20]});
+----
+obs_idx 20 is out of range: test/data/wildcard_sample2.h5ad has 20 cells
+
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/wildcard_sample*.h5ad', obs_idx := MAP {'wildcard_sample9.h5ad': [0]});
+----
+obs_idx key 'wildcard_sample9.h5ad' is not one of the scan's files
+
+statement error
+SELECT * FROM anndata_scan_x_long('test/data/wildcard_sample1.h5ad', obs_idx := 5);
+----
+obs_idx must be a list of cells, or a MAP from file to its list of cells

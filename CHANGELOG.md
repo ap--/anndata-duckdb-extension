@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`obs_idx := MAP {'file': [...], ...}` selects different cells in each file** of an `anndata_scan_x_long` or
+  `anndata_scan_obs` glob, so an atlas over hundreds of files is one scan rather than a query per file. Keys are a
+  file's path or its name (`_file_name`); files without a key give no cells and `anndata_scan_x_long` does not
+  open them. A list still applies to every file.
 - **WHERE filters on categorical and boolean obs/var columns are pushed into the scan**, and
   **`anndata_scan_obs(..., obs_idx := [...])` reads only the listed cells.**
   - A filter on one such column (`=`, `IN`, `LIKE`, `IS NULL`, `coalesce`, ...) is evaluated once per file on

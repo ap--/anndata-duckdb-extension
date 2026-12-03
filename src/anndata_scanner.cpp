@@ -241,8 +241,8 @@ string AnndataScanner::GetAnndataInfo(const string &path) {
 }
 
 // Table function implementations for .obs table
-// obs_idx := [...]: sorted, unique rows; NULL selects none (as obs_idx = ANY(NULL) would)
-static vector<idx_t> ParseObsIdx(const Value &value) {
+// A list of cells: sorted, unique rows; NULL selects none (as obs_idx = ANY(NULL) would)
+static vector<idx_t> ParseRowList(const Value &value) {
 	vector<idx_t> rows;
 	const vector<Value> none;
 	const auto &entries = value.IsNull() ? none : ListValue::GetChildren(value);
@@ -259,6 +259,73 @@ static vector<idx_t> ParseObsIdx(const Value &value) {
 	std::sort(rows.begin(), rows.end());
 	rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
 	return rows;
+}
+
+idx_t ObsIdxSelection::Total(idx_t n_files) const {
+	if (!per_file) {
+		return rows.size() * n_files;
+	}
+	idx_t total = 0;
+	for (idx_t i = 0; i < n_files && i < file_rows.size(); i++) {
+		total += file_rows[i].size();
+	}
+	return total;
+}
+
+ObsIdxSelection ParseObsIdxSelection(const Value &value, const vector<string> &files) {
+	ObsIdxSelection selection;
+	if (value.IsNull()) {
+		return selection;
+	}
+	auto type_id = value.type().id();
+	if (type_id == LogicalTypeId::LIST) {
+		selection.rows = ParseRowList(value);
+		return selection;
+	}
+	if (type_id != LogicalTypeId::MAP) {
+		throw InvalidInputException("obs_idx must be a list of cells, or a MAP from file to its list of cells; got %s",
+		                            value.type().ToString());
+	}
+	selection.per_file = true;
+	selection.file_rows.resize(files.size());
+	for (auto &entry : MapValue::GetChildren(value)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (key_value[0].IsNull()) {
+			continue;
+		}
+		auto key = key_value[0].ToString();
+		// The file's path, or else its name, which must then be unique among the scan's files
+		idx_t match = DConstants::INVALID_INDEX;
+		for (idx_t i = 0; i < files.size() && match == DConstants::INVALID_INDEX; i++) {
+			if (files[i] == key) {
+				match = i;
+			}
+		}
+		for (idx_t i = 0; i < files.size() && match == DConstants::INVALID_INDEX; i++) {
+			if (GlobHandler::GetBaseName(files[i]) != key) {
+				continue;
+			}
+			for (idx_t j = i + 1; j < files.size(); j++) {
+				if (GlobHandler::GetBaseName(files[j]) == key) {
+					throw InvalidInputException("obs_idx key '%s' names several of the scan's files (%s and %s): use "
+					                            "the file's path",
+					                            key, files[i], files[j]);
+				}
+			}
+			match = i;
+		}
+		if (match == DConstants::INVALID_INDEX) {
+			throw InvalidInputException("obs_idx key '%s' is not one of the scan's files", key);
+		}
+		auto rows = ParseRowList(key_value[1]);
+		auto &file_rows = selection.file_rows[match];
+		file_rows.insert(file_rows.end(), rows.begin(), rows.end());
+	}
+	for (auto &file_rows : selection.file_rows) {
+		std::sort(file_rows.begin(), file_rows.end());
+		file_rows.erase(std::unique(file_rows.begin(), file_rows.end()), file_rows.end());
+	}
+	return selection;
 }
 
 unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFunctionBindInput &input,
@@ -339,18 +406,16 @@ unique_ptr<FunctionData> AnndataScanner::ObsBind(ClientContext &context, TableFu
 	auto obs_idx = input.named_parameters.find("obs_idx");
 	if (obs_idx != input.named_parameters.end()) {
 		bind_data->has_obs_idx = true;
-		bind_data->obs_idx = ParseObsIdx(obs_idx->second);
-		if (!bind_data->obs_idx.empty()) {
-			// Every listed row must exist in every file
-			idx_t n_files = bind_data->is_multi_file ? bind_data->file_paths.size() : 1;
-			for (idx_t i = 0; i < n_files; i++) {
-				idx_t rows =
-				    bind_data->is_multi_file ? bind_data->harmonized_schema.file_row_counts[i] : bind_data->row_count;
-				if (bind_data->obs_idx.back() >= rows) {
-					throw InvalidInputException(
-					    "obs_idx %llu is out of range: %s has %llu cells", bind_data->obs_idx.back(),
-					    bind_data->is_multi_file ? bind_data->file_paths[i] : bind_data->file_path, rows);
-				}
+		vector<string> files = bind_data->is_multi_file ? bind_data->file_paths : vector<string> {bind_data->file_path};
+		bind_data->obs_idx = ParseObsIdxSelection(obs_idx->second, files);
+		// Every listed row must exist in its file
+		for (idx_t i = 0; i < files.size(); i++) {
+			auto &listed = bind_data->obs_idx.RowsOf(i);
+			idx_t rows =
+			    bind_data->is_multi_file ? bind_data->harmonized_schema.file_row_counts[i] : bind_data->row_count;
+			if (!listed.empty() && listed.back() >= rows) {
+				throw InvalidInputException("obs_idx %llu is out of range: %s has %llu cells", listed.back(), files[i],
+				                            rows);
 			}
 		}
 	}
@@ -2811,11 +2876,13 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		obs_rows_func.name = "anndata_scan_obs";
 		SetFrameScanCallbacks(obs_rows_func, FrameScanKind::OBS);
 		AddSchemaModeParameter(obs_rows_func);
-		obs_rows_func.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::LIST(LogicalType::BIGINT));
+		// A list of cells, or a MAP from file to its cells (ObsIdxSelection)
+		obs_rows_func.GetSignature().AddKeywordOnly(Identifier("obs_idx"), LogicalType::ANY);
 		docs.Add(obs_rows_func, {"path"},
 		         "Scan the obs DataFrame like anndata_scan_obs(path), reading only the cells listed in obs_idx "
-		         "(0-based rows of each file; order and duplicates do not matter), as anndata_scan_x_long does. A NULL "
-		         "list reads no cells.",
+		         "(0-based rows of each file; order and duplicates do not matter), or with a MAP from file (path or "
+		         "_file_name) to cells, each file's own cells, as anndata_scan_x_long does. A NULL list reads no "
+		         "cells.",
 		         "SELECT * FROM anndata_scan_obs('data.h5ad', obs_idx := [0, 5, 7]);");
 		docs.Register(loader);
 	}
@@ -2882,10 +2949,11 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		auto x_long_rows_func = GetAnndataScanXLongFunction(true);
 		docs.Add(x_long_rows_func, {"path"},
 		         "Scan an expression matrix in long form like anndata_scan_x_long(path), reading only the cells "
-		         "listed in obs_idx (0-based rows of each file; order and duplicates do not matter). A NULL list "
-		         "reads no cells, like an empty one. To select cells by their metadata, collect them first: SET "
-		         "VARIABLE cells = (SELECT list(obs_idx) FROM anndata_scan_obs(path) WHERE ...), then pass "
-		         "obs_idx := getvariable('cells').",
+		         "listed in obs_idx (0-based rows of each file; order and duplicates do not matter), or with a MAP "
+		         "from file (path or _file_name) to cells, each file's own cells; files without a key are not "
+		         "read. A NULL list reads no cells, like an empty one. To select cells by their metadata, collect "
+		         "them first: SET VARIABLE cells = (SELECT list(obs_idx) FROM anndata_scan_obs(path) WHERE ...), "
+		         "then pass obs_idx := getvariable('cells').",
 		         "SELECT obs_idx, var_idx, value FROM anndata_scan_x_long('data.h5ad', obs_idx := [0, 5, 7]);");
 		docs.Register(loader);
 	}

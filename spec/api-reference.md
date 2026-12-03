@@ -78,8 +78,9 @@ Returns observation (cell) metadata with obs_idx and all metadata columns.
 **Parameters:**
 - `path`: File path or glob pattern (e.g., `'data/*.h5ad'`, `'s3://bucket/*.h5ad'`)
 - `schema_mode` (named, optional): `'intersection'` (default) or `'union'`
-- `obs_idx` (named, optional): `LIST(BIGINT)` of cells to read from each file. Order and duplicates do not
-  matter; `NULL` or `[]` reads nothing; an index past a file's cells is an error.
+- `obs_idx` (named, optional): a list of cells to read from each file, or a MAP from file (its path, or its
+  `_file_name`) to the cells to read from it, other files giving none. Order and duplicates do not matter;
+  `NULL` or `[]` reads nothing; an index past a file's cells is an error.
 
 When using a glob pattern, a `_file_name` column is added to identify the source file for each row.
 
@@ -122,7 +123,8 @@ Returns an expression matrix in long form: one row per nonzero entry, (obs_idx, 
 **Parameters:**
 - `path`: File path, URL or glob pattern
 - `matrix` (named, optional): `'X'` (default), `'raw'` (raw/X) or `'layers/<name>'`
-- `obs_idx` (named, optional): rows to read within each file. A NULL list reads no rows, like an empty one.
+- `obs_idx` (named, optional): rows to read within each file, or a MAP from file (its path, or its name) to its
+  rows; files without a key are not opened. A NULL list reads no rows, like an empty one.
 
 WHERE filters on `obs_idx` (=, <, >, BETWEEN, IN with constants) also limit the rows read; `EXPLAIN` shows them as `Rows Read`. To select cells by obs metadata, collect their indices into a variable: `SET VARIABLE c = (SELECT list(obs_idx) FROM anndata_scan_obs('path') WHERE ...)`, then pass `obs_idx := getvariable('c')`.
 

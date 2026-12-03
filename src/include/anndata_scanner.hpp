@@ -21,6 +21,23 @@ unique_ptr<H5ReaderMultithreaded> CreateH5Reader(ClientContext &context, const s
 // anndata_scan_x_long (anndata_x_long.cpp); one overload without and one with the obs_idx parameter
 TableFunction GetAnndataScanXLongFunction(bool with_obs_idx);
 
+// obs_idx := of anndata_scan_obs and anndata_scan_x_long: a list of cells read from every file, or a MAP from a
+// file (its path, or its name as in _file_name) to the cells read from it, the scan's other files giving none.
+// NULL selects no cells. The rows are sorted and unique.
+struct ObsIdxSelection {
+	bool per_file = false;
+	vector<idx_t> rows;
+	vector<vector<idx_t>> file_rows;
+
+	const vector<idx_t> &RowsOf(idx_t file_idx) const {
+		return per_file ? file_rows[file_idx] : rows;
+	}
+	//! The cells listed over the first n_files files
+	idx_t Total(idx_t n_files) const;
+};
+// Parses obs_idx := for a scan of `files` (in the scan's order)
+ObsIdxSelection ParseObsIdxSelection(const Value &value, const vector<string> &files);
+
 // The parallel, projected scan of anndata_scan_obs, anndata_scan_var and anndata_scan_raw_var
 // (anndata_frame_scan.cpp): sets the scan, init, partition and cardinality callbacks of `function`
 enum class FrameScanKind : uint8_t { OBS, VAR, RAW_VAR };
@@ -146,9 +163,9 @@ struct AnndataBindData : public TableFunctionData {
 	// For info scanning
 	bool is_info_scan = false;
 
-	// anndata_scan_obs(..., obs_idx := [...]): the rows read from every file (sorted, unique)
+	// anndata_scan_obs(..., obs_idx := ...): the rows read from each file
 	bool has_obs_idx = false;
-	vector<idx_t> obs_idx;
+	ObsIdxSelection obs_idx;
 	// obs/var scans: WHERE filters that reference one column (pushdown_complex_filter), as (column, filter with the
 	// column replaced by BoundReferenceExpression 0). They stay in the plan; a scan evaluates them once per file on
 	// a categorical or boolean column's possible values, and reads only the rows whose codes pass.
