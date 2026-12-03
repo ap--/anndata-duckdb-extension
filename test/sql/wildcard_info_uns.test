@@ -265,14 +265,14 @@ _file_name	VARCHAR
 property	VARCHAR
 value	VARCHAR
 
-# Every file contributes its full property set (9 rows each for these fixtures)
+# Every file contributes its full property set (11 rows each for these fixtures)
 query II
 SELECT _file_name, COUNT(*) FROM anndata_info('test/data/wildcard_uns_sample*.h5ad')
 GROUP BY _file_name ORDER BY _file_name;
 ----
-wildcard_uns_sample1.h5ad	9
-wildcard_uns_sample2.h5ad	9
-wildcard_uns_sample3.h5ad	9
+wildcard_uns_sample1.h5ad	11
+wildcard_uns_sample2.h5ad	11
+wildcard_uns_sample3.h5ad	11
 
 # Rows are emitted file by file in sorted file order
 query II
@@ -322,11 +322,11 @@ wildcard_sample1.h5ad	obs, var, X, obsm, varm, layers, obsp, varp
 wildcard_sample2.h5ad	obs, var, X, obsm, varm, layers, obsp, varp
 wildcard_sample3.h5ad	obs, var, X, obsm, varm, layers, obsp, varp
 
-# 15 properties per file for those fixtures
+# 17 properties per file for those fixtures
 query I
 SELECT COUNT(*) FROM anndata_info('test/data/wildcard_sample*.h5ad');
 ----
-45
+51
 
 # Properties present in only some of the matched files
 query II
@@ -358,7 +358,7 @@ _file_name
 query I
 SELECT COUNT(*) FROM anndata_info('test/data/wildcard_uns_sample1.h5ad');
 ----
-9
+11
 
 query I
 SELECT value FROM anndata_info('test/data/wildcard_uns_sample1.h5ad') WHERE property = 'file_path';

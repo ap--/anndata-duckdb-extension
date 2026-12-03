@@ -27,7 +27,7 @@ ATTACH '${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad' AS httpdata (TYPE
 query I
 SELECT COUNT(*) FROM (SELECT * FROM httpdata.info);
 ----
-15
+17
 
 # =============================================================================
 # Test 2: obs table (cell metadata)
@@ -207,7 +207,7 @@ DETACH httpdata;
 query I
 SELECT COUNT(*) FROM anndata_info('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad');
 ----
-15
+17
 
 # =============================================================================
 # Test 12: Function interface - anndata_scan_obs

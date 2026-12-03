@@ -2680,12 +2680,31 @@ static vector<pair<string, string>> CollectInfoRows(H5ReaderMultithreaded &reade
 	info_rows.emplace_back("var_name_column", bind_data.var_name_column);
 	info_rows.emplace_back("var_id_column", bind_data.var_id_column);
 
+	// The obs/var columns that hold the cell and gene ids. AnnData names them in the frame's _index attribute;
+	// it is "_index" unless the DataFrame's index had a name when the file was written.
+	if (has_obs) {
+		auto obs_index = reader.GetDataFrameIndexColumn("/obs");
+		if (!obs_index.empty()) {
+			info_rows.emplace_back("obs_index_column", obs_index);
+		}
+	}
+	if (has_var) {
+		auto var_index = reader.GetDataFrameIndexColumn("/var");
+		if (!var_index.empty()) {
+			info_rows.emplace_back("var_index_column", var_index);
+		}
+	}
+
 	// Raw section info
 	if (reader.HasRawData()) {
 		info_rows.emplace_back("raw", "true");
 		try {
 			info_rows.emplace_back("raw_n_vars", to_string(reader.GetRawVarCount()));
 		} catch (...) {
+		}
+		auto raw_var_index = reader.GetDataFrameIndexColumn("/raw/var");
+		if (!raw_var_index.empty()) {
+			info_rows.emplace_back("raw_var_index_column", raw_var_index);
 		}
 		try {
 			auto raw_x_info = reader.GetRawXMatrixInfo();
@@ -3159,9 +3178,10 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		info_func.name = "anndata_info";
 		docs.Add(info_func, {"path"},
 		         "Summarize an .h5ad file as property/value rows: n_obs, n_vars, the shape and sparsity of X, the "
-		         "groups present, and the names of its layers and of its obsm, varm, obsp and varp matrices. Run it "
-		         "first to see what a file holds before scanning it. path works as in anndata_scan_obs; with a glob "
-		         "every file contributes its own rows, tagged with _file_name.",
+		         "groups present, the names of its layers and of its obsm, varm, obsp and varp matrices, and "
+		         "obs_index_column / var_index_column, the obs and var columns that hold the cell and gene ids. Run "
+		         "it first to see what a file holds before scanning it. path works as in anndata_scan_obs; with a "
+		         "glob every file contributes its own rows, tagged with _file_name.",
 		         "SELECT * FROM anndata_info('data.h5ad');");
 
 		// Also register with optional var_name_column and var_id_column parameters

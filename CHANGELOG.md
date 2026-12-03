@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`anndata_info` reports the obs and var index columns** as `obs_index_column` and `var_index_column`
+  (`raw_var_index_column` for raw/var). AnnData names the column holding the cell or gene ids in the dataframe's
+  `_index` attribute. It is `_index` unless the pandas index had a name when the file was written: 11 of the 60
+  smallest eligible CELLxGENE datasets use `indx`, which the scans return as an ordinary column. The rows are
+  omitted when the attribute is absent (old compound-dataset files).
 - **`anndata_scan_x_long(path [, matrix] [, obs_idx])`: expression matrices in long form**, one row per nonzero
   entry (`obs_idx`, `var_idx`, `value` in the stored type).
   - Reads X, `raw` (raw/X) or `layers/<name>`, from CSR, CSC or dense storage, and globs (`_file_name`).

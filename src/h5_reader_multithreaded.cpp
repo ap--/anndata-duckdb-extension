@@ -812,6 +812,19 @@ std::vector<H5ReaderMultithreaded::ColumnInfo> H5ReaderMultithreaded::GetVarColu
 	return GetVarColumnsAtPath("/var", "var_idx");
 }
 
+std::string H5ReaderMultithreaded::GetDataFrameIndexColumn(const std::string &frame_path) {
+	auto h5_lock = H5GlobalLock::Acquire();
+	try {
+		if (!IsGroupPresent(frame_path)) {
+			return "";
+		}
+		H5GroupHandle group(*file_handle, frame_path);
+		return ReadStringAttribute(group.get(), "_index");
+	} catch (const std::exception &) {
+		return "";
+	}
+}
+
 std::vector<H5ReaderMultithreaded::ColumnInfo> H5ReaderMultithreaded::GetRawVarColumns() {
 	return GetVarColumnsAtPath("/raw/var", "var_idx");
 }

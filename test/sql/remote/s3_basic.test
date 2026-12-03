@@ -44,7 +44,7 @@ ATTACH 's3://data/test_comprehensive.h5ad' AS s3data (TYPE ANNDATA);
 query I
 SELECT COUNT(*) FROM (SELECT * FROM s3data.info);
 ----
-15
+17
 
 # =============================================================================
 # Test 2: obs table (cell metadata)
@@ -224,7 +224,7 @@ DETACH s3data;
 query I
 SELECT COUNT(*) FROM anndata_info('s3://data/test_comprehensive.h5ad');
 ----
-15
+17
 
 # =============================================================================
 # Test 12: Function interface - anndata_scan_obs

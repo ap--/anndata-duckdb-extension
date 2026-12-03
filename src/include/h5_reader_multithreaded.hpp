@@ -57,6 +57,10 @@ public:
 	std::vector<ColumnInfo> GetObsColumns();
 	std::vector<ColumnInfo> GetVarColumns();
 
+	// Name of the column that holds the index of the dataframe group at frame_path (AnnData's "_index"
+	// attribute, e.g. "_index" or "cell_id"); "" when the attribute is absent or frame_path is not a group
+	std::string GetDataFrameIndexColumn(const std::string &frame_path);
+
 	// Read data
 	void ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);
 	void ReadVarColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);

@@ -227,6 +227,10 @@ Properties include:
 - `tables`: SQL-accessible tables (comma-separated)
 - `obsp_keys`: Available obsp matrices (comma-separated)
 - `varp_keys`: Available varp matrices (comma-separated)
+- `obs_index_column` / `var_index_column` (and `raw_var_index_column`): the obs/var column holding the cell and
+  gene ids, from the dataframe's `_index` attribute. It is `_index` unless the pandas index had a name when the
+  file was written (CELLxGENE files sometimes use `indx`); scans return it as an ordinary column under that name.
+  Omitted when the attribute is absent (older files).
 
 #### Example
 ```sql
