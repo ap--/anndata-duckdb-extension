@@ -858,3 +858,49 @@ RESET anndata_http_prefetch_on_open;
 
 statement ok
 RESET anndata_http_block_size;
+
+# =============================================================================
+# Test 31: An obs scan prefetches a remote string column's heap collections only up to its budget, the first rows'
+# first, and the units after the row where it stopped prefetch theirs when they come. Here one collection at a time
+# (of the three of test_large_sparse's obs index) in units of 700 rows: every row's string, as the local file has it
+# =============================================================================
+
+statement ok
+SET anndata_debug_heap_prefetch_bytes = 1;
+
+statement ok
+SET anndata_debug_frame_unit_rows = 700;
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [3, 900, 1499, 1500, 2100, 2999])
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (3, 900, 1499, 1500, 2100, 2999))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (3, 900, 1499, 1500, 2100, 2999)
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [3, 900, 1499, 1500, 2100, 2999]))
+);
+----
+0
+
+statement ok
+RESET anndata_debug_heap_prefetch_bytes;
+
+statement ok
+RESET anndata_debug_frame_unit_rows;
+
+statement ok
+RESET anndata_http_block_size;

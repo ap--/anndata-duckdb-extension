@@ -54,6 +54,8 @@ struct FrameScanFile {
 	idx_t filters_prefetched_hi = 0;
 	idx_t others_prefetched_lo = 0;
 	idx_t others_prefetched_hi = 0;
+	//! Bytes of string heaps prefetched at once (0: the reader's default)
+	idx_t heap_prefetch_bytes = 0;
 
 	~FrameScanFile() {
 		// The columns' datasets before the file
@@ -65,6 +67,7 @@ struct FrameScanFile {
 struct FrameScanGlobalState : public GlobalTableFunctionState {
 	mutex lock;
 	idx_t unit_rows = SLAB_ROWS;
+	idx_t heap_prefetch_bytes = 0;
 	idx_t file_idx = 0;
 	//! The file units are handed out from, dropped after its last unit
 	shared_ptr<FrameScanFile> file;
@@ -247,6 +250,10 @@ static unique_ptr<GlobalTableFunctionState> FrameScanInitGlobal(ClientContext &c
 	    unit_rows.GetValue<uint64_t>() > 0) {
 		result->unit_rows = unit_rows.GetValue<uint64_t>();
 	}
+	Value heap_bytes;
+	if (context.TryGetCurrentSetting("anndata_debug_heap_prefetch_bytes", heap_bytes) && !heap_bytes.IsNull()) {
+		result->heap_prefetch_bytes = heap_bytes.GetValue<uint64_t>();
+	}
 	result->column_ids = input.column_ids;
 	if (result->column_ids.empty()) {
 		for (idx_t col = 0; col < bind_data.column_count; col++) {
@@ -275,6 +282,7 @@ static bool ClaimUnit(ClientContext &context, const AnndataBindData &bind_data, 
 	while (gstate.file_idx < FileCount(bind_data)) {
 		if (!gstate.file) {
 			gstate.file = OpenFrameFile(context, bind_data, gstate.column_ids, frame_path, gstate.file_idx);
+			gstate.file->heap_prefetch_bytes = gstate.heap_prefetch_bytes;
 			gstate.next_row = 0;
 		}
 		if (bind_data.has_obs_idx) {
@@ -309,16 +317,17 @@ static void PrefetchColumns(const AnndataBindData &bind_data, FrameScanFile &fil
 	}
 	idx_t end;
 	if (state.dense) {
-		end = file.reader->PrefetchFrameRows(columns, state.row_lo, state.row_hi, file.n_rows, PREFETCH_BYTES);
+		end = file.reader->PrefetchFrameRows(columns, state.row_lo, state.row_hi, file.n_rows, PREFETCH_BYTES,
+		                                     file.heap_prefetch_bytes);
 	} else if (filtered) {
 		end = file.reader->PrefetchFrameRows(columns, state.rows.data(), state.rows.size(), state.row_hi, state.row_lo,
-		                                     state.row_hi, file.n_rows, PREFETCH_BYTES);
+		                                     state.row_hi, file.n_rows, PREFETCH_BYTES, file.heap_prefetch_bytes);
 	} else {
 		auto &listed = bind_data.obs_idx.RowsOf(file.file_idx);
 		auto first = std::lower_bound(listed.begin(), listed.end(), state.row_lo);
 		end = file.reader->PrefetchFrameRows(columns, listed.data() + (first - listed.begin()),
 		                                     static_cast<idx_t>(listed.end() - first), file.n_rows, state.row_lo,
-		                                     state.row_hi, file.n_rows, PREFETCH_BYTES);
+		                                     state.row_hi, file.n_rows, PREFETCH_BYTES, file.heap_prefetch_bytes);
 	}
 	if (end > state.row_lo) {
 		lo = state.row_lo;

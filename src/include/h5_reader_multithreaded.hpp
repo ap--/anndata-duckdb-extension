@@ -117,16 +117,18 @@ public:
 	void IndexFrameColumns(const std::vector<FrameColumn *> &columns);
 	//! Remote files: fetches the chunks that hold rows [row_lo, row_min_hi) of the columns' datasets, and of the
 	//! rows after them up to row_max_hi while the bytes stay within max_bytes, concurrently, before the reads of
-	//! those rows ask for them one at a time. Returns the row up to which they are fetched.
+	//! those rows ask for them one at a time; then the string heaps of those rows, up to heap_bytes (0: half the
+	//! HTTP driver's extent cache), the first rows' first. Returns the row up to which both are fetched.
 	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi,
-	                        idx_t max_bytes);
+	                        idx_t max_bytes, idx_t heap_bytes = 0);
 	//! Remote files, for listed rows (sorted, from row_lo, known up to rows_hi: obs_idx := or those a filter left):
 	//! when the ones in [row_lo, row_min_hi) need at least half the range's chunk bytes, fetches as the range
 	//! overload (the rows are spread over the range, and likely over the rows after it too). Otherwise fetches their
 	//! chunks and those of the listed rows after them, up to rows_hi, while the bytes stay within max_bytes.
 	//! Returns the row up to which the rows' chunks are fetched.
 	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, const idx_t *rows, idx_t row_count,
-	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes);
+	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes,
+	                        idx_t heap_bytes = 0);
 
 	//! Remote files: fetches the object headers of the objects in the group at `root`, down to `levels` below it, a
 	//! level per round of concurrent requests (at most max_objects of them), with the B-tree nodes, heaps and
@@ -392,9 +394,11 @@ private:
 	void PrefetchCategoryHeaps(const std::vector<std::string> &groups);
 	// Remote files, after the chunks of rows [row_lo, row_hi) (or of the listed rows [rows, rows_end) among them)
 	// are prefetched: fetches the global heap collections that hold those rows' strings in the columns with
-	// `strings` plans, all at once, decoding the heap IDs from the prefetched chunks. With HDF5's lock held.
-	void PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi, const idx_t *rows,
-	                         const idx_t *rows_end);
+	// `strings` plans, at once, decoding the heap IDs from the prefetched chunks. Only up to heap_bytes (0: half the
+	// extent cache), those of the first rows first; returns the row before which every row's are fetched. With
+	// HDF5's lock held.
+	idx_t PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi, const idx_t *rows,
+	                          const idx_t *rows_end, idx_t heap_bytes);
 
 	// Helper to set value in vector based on type
 	static void SetTypedValue(Vector &vec, idx_t row, double value);

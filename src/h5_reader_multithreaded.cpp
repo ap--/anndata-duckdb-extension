@@ -1527,51 +1527,99 @@ private:
 	H5RawReader &reader;
 };
 
-//! Adds the global heap collections that `count` variable-length elements, as stored, refer to: each is a length,
-//! then the heap ID (collection address, object index)
-void CollectHeapCollections(const uint8_t *elements, idx_t count, idx_t element_size, uint8_t sizeof_addr,
-                            std::vector<uint64_t> &collections) {
+//! The global heap collection a variable-length element, as stored, refers to (it is a length, then the heap ID:
+//! collection address, object index); 0 if none
+uint64_t HeapCollection(const uint8_t *element, idx_t element_size, uint8_t sizeof_addr) {
 	if (element_size < 8 + idx_t(sizeof_addr) || sizeof_addr > 8) {
-		return;
+		return 0;
 	}
 	const uint64_t undefined = sizeof_addr == 8 ? ~uint64_t(0) : (uint64_t(1) << (8 * sizeof_addr)) - 1;
+	uint64_t address = 0;
+	memcpy(&address, element + 4, sizeof_addr);
+	return address == undefined ? 0 : address;
+}
+
+//! Adds the global heap collections that `count` variable-length elements, as stored, refer to
+void CollectHeapCollections(const uint8_t *elements, idx_t count, idx_t element_size, uint8_t sizeof_addr,
+                            std::vector<uint64_t> &collections) {
 	for (idx_t i = 0; i < count; i++) {
-		uint64_t address = 0;
-		memcpy(&address, elements + i * element_size + 4, sizeof_addr);
-		if (address != 0 && address != undefined) {
+		auto address = HeapCollection(elements + i * element_size, element_size, sizeof_addr);
+		if (address != 0) {
 			collections.push_back(address);
 		}
 	}
 }
 
-//! Fetches global heap collections concurrently into the extent cache: the 4 KiB that HDF5 reads first (a
-//! collection's minimum size), then the rest of larger ones in a second round
-void PrefetchHeapCollections(H5RawReader &reader, std::vector<uint64_t> collections) {
-	std::sort(collections.begin(), collections.end());
-	collections.erase(std::unique(collections.begin(), collections.end()), collections.end());
-	constexpr uint64_t COLLECTION_PREFETCH = 4096;
-	std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	ranges.reserve(collections.size());
+//! The distinct collections, in their order
+std::vector<uint64_t> DistinctInOrder(const std::vector<uint64_t> &collections) {
+	std::vector<uint64_t> result;
+	std::unordered_set<uint64_t> seen;
 	for (auto address : collections) {
-		ranges.emplace_back(address, COLLECTION_PREFETCH);
+		if (seen.insert(address).second) {
+			result.push_back(address);
+		}
+	}
+	return result;
+}
+
+//! Fetches global heap collections (distinct), in their order, concurrently into the extent cache while they fit in
+//! max_bytes, the first one in any case: the 4 KiB that HDF5 reads first (a collection's minimum size), which tells
+//! their sizes, then the rest of larger ones. Returns how many of them, from the first, it fetched whole. More
+//! than the extent cache holds would evict one another before HDF5 reads them, each then fetched as a block.
+idx_t PrefetchHeapCollections(H5RawReader &reader, const std::vector<uint64_t> &collections, uint64_t max_bytes) {
+	constexpr uint64_t COLLECTION_PREFETCH = 4096;
+	if (collections.empty()) {
+		return 0;
+	}
+	const auto sizeof_size = reader.SizeofSize();
+	std::vector<uint8_t> header;
+	// "GCOL", version, 3 reserved bytes, then the collection's size
+	auto size_of = [&](uint64_t address) {
+		uint64_t size = COLLECTION_PREFETCH;
+		if (reader.Read(address, 8 + sizeof_size, header) && memcmp(header.data(), "GCOL", 4) == 0) {
+			uint64_t stored = 0;
+			memcpy(&stored, header.data() + 8, MinValue<size_t>(sizeof_size, sizeof(stored)));
+			size = MaxValue(size, stored);
+		}
+		return size;
+	};
+	// As many as fit if they are the size of the first (one writer's collections mostly are): the 4 KiB read of
+	// each is fetched in ranges that merge across small gaps, which for collections next to one another are all of
+	// their bytes
+	reader.Prefetch({{collections[0], COLLECTION_PREFETCH}});
+	idx_t candidates = MinValue<idx_t>(collections.size(), MaxValue<uint64_t>(1, max_bytes / size_of(collections[0])));
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.reserve(candidates);
+	for (idx_t i = 0; i < candidates; i++) {
+		ranges.emplace_back(collections[i], COLLECTION_PREFETCH);
 	}
 	reader.Prefetch(ranges);
 	ranges.clear();
-	const auto sizeof_size = reader.SizeofSize();
-	std::vector<uint8_t> header;
-	for (auto address : collections) {
-		// "GCOL", version, 3 reserved bytes, then the collection's size
-		if (!reader.Read(address, 8 + sizeof_size, header) || memcmp(header.data(), "GCOL", 4) != 0) {
-			continue;
+	uint64_t total = 0;
+	idx_t fetched = 0;
+	for (idx_t i = 0; i < candidates; i++) {
+		auto size = size_of(collections[i]);
+		if (i > 0 && total + size > max_bytes) {
+			break;
 		}
-		uint64_t size = 0;
-		memcpy(&size, header.data() + 8, MinValue<size_t>(sizeof_size, sizeof(size)));
+		total += size;
 		if (size > COLLECTION_PREFETCH) {
 			// Whole, so that one extent holds HDF5's read of it
-			ranges.emplace_back(address, size);
+			ranges.emplace_back(collections[i], size);
 		}
+		fetched = i + 1;
 	}
 	reader.Prefetch(ranges);
+	return fetched;
+}
+
+//! What heap collections a prefetch may take: half the extent cache, the rest for the chunks prefetched with them
+uint64_t HeapPrefetchBudget(hid_t file) {
+#ifndef DUCKDB_NO_REMOTE_VFD
+	return RemoteExtentBudget(file) / 2;
+#else
+	return 0;
+#endif
 }
 
 } // namespace
@@ -1639,7 +1687,7 @@ static uint64_t CollectFrameChunks(const std::vector<H5ReaderMultithreaded::Fram
 #endif
 
 idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> &columns, idx_t row_lo,
-                                               idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes) {
+                                               idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes, idx_t heap_bytes) {
 #ifndef DUCKDB_NO_REMOTE_VFD
 	if (!is_remote || row_lo >= row_min_hi) {
 		return row_max_hi;
@@ -1658,8 +1706,7 @@ idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> 
 	CollectFrameChunks(columns, row_lo, row_hi, &ranges);
 	auto h5_lock = Lock();
 	PrefetchRemoteExtents(*file_handle, ranges);
-	PrefetchStringHeaps(columns, row_lo, row_hi, nullptr, nullptr);
-	return row_hi;
+	return MinValue(row_hi, PrefetchStringHeaps(columns, row_lo, row_hi, nullptr, nullptr, heap_bytes));
 #else
 	return row_max_hi;
 #endif
@@ -1667,7 +1714,7 @@ idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> 
 
 idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> &columns, const idx_t *rows,
                                                idx_t row_count, idx_t rows_hi, idx_t row_lo, idx_t row_min_hi,
-                                               idx_t row_max_hi, idx_t max_bytes) {
+                                               idx_t row_max_hi, idx_t max_bytes, idx_t heap_bytes) {
 #ifndef DUCKDB_NO_REMOTE_VFD
 	if (!is_remote || row_lo >= row_min_hi) {
 		return row_lo;
@@ -1677,7 +1724,7 @@ idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> 
 	ChunkRanges ranges;
 	auto bytes = CollectFrameChunks(columns, rows, unit_end, ranges);
 	if (2 * bytes >= CollectFrameChunks(columns, row_lo, row_min_hi, nullptr)) {
-		return PrefetchFrameRows(columns, row_lo, row_min_hi, row_max_hi, max_bytes);
+		return PrefetchFrameRows(columns, row_lo, row_min_hi, row_max_hi, max_bytes, heap_bytes);
 	}
 	// Also the listed rows after the range, by steps of its span, while the total stays within max_bytes
 	idx_t step = row_min_hi - row_lo;
@@ -1697,18 +1744,17 @@ idx_t H5ReaderMultithreaded::PrefetchFrameRows(const std::vector<FrameColumn *> 
 	}
 	auto h5_lock = Lock();
 	PrefetchRemoteExtents(*file_handle, ranges);
-	PrefetchStringHeaps(columns, row_lo, row_hi, rows, unit_end);
-	return row_hi;
+	return MinValue(row_hi, PrefetchStringHeaps(columns, row_lo, row_hi, rows, unit_end, heap_bytes));
 #else
 	return row_max_hi;
 #endif
 }
 
-void H5ReaderMultithreaded::PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi,
-                                                const idx_t *rows, const idx_t *rows_end) {
+idx_t H5ReaderMultithreaded::PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi,
+                                                 const idx_t *rows, const idx_t *rows_end, idx_t heap_bytes) {
 	H5RawReader reader(*file_handle);
 	if (!reader.Valid()) {
-		return;
+		return row_hi;
 	}
 	// The elements to decode: the rows' range, or the chunks that hold listed rows, whole
 	struct Part {
@@ -1737,7 +1783,7 @@ void H5ReaderMultithreaded::PrefetchStringHeaps(const std::vector<FrameColumn *>
 		}
 	}
 	if (parts.empty()) {
-		return;
+		return row_hi;
 	}
 	try {
 		std::vector<std::vector<uint8_t>> elements(parts.size());
@@ -1748,24 +1794,52 @@ void H5ReaderMultithreaded::PrefetchStringHeaps(const std::vector<FrameColumn *>
 		}
 		CachedRawSource source(reader);
 		H5ReadArrays(reads, source);
-		std::vector<uint64_t> collections;
+		// Each collection with the first row that needs it, in row order: consecutive rows of a column mostly share
+		// one, so only where a column's collection changes
+		std::vector<std::pair<idx_t, uint64_t>> firsts;
+		uint64_t previous = 0;
+		const H5ArrayPlan *previous_plan = nullptr;
+		auto add = [&](const H5ArrayPlan *plan, idx_t row, const uint8_t *element) {
+			auto address = HeapCollection(element, plan->element_size, reader.SizeofAddr());
+			if (address != 0 && (plan != previous_plan || address != previous)) {
+				firsts.emplace_back(row, address);
+			}
+			previous = address;
+			previous_plan = plan;
+		};
 		for (idx_t i = 0; i < parts.size(); i++) {
 			auto element_size = parts[i].plan->element_size;
 			if (!rows) {
-				CollectHeapCollections(elements[i].data(), parts[i].hi - parts[i].lo, element_size, reader.SizeofAddr(),
-				                       collections);
+				for (idx_t row = parts[i].lo; row < parts[i].hi; row++) {
+					add(parts[i].plan, row, elements[i].data() + (row - parts[i].lo) * element_size);
+				}
 				continue;
 			}
 			for (auto row = std::lower_bound(rows, rows_end, parts[i].lo); row != rows_end && *row < parts[i].hi;
 			     ++row) {
-				CollectHeapCollections(elements[i].data() + (*row - parts[i].lo) * element_size, 1, element_size,
-				                       reader.SizeofAddr(), collections);
+				add(parts[i].plan, *row, elements[i].data() + (*row - parts[i].lo) * element_size);
 			}
 		}
-		PrefetchHeapCollections(reader, std::move(collections));
+		std::stable_sort(
+		    firsts.begin(), firsts.end(),
+		    [](const std::pair<idx_t, uint64_t> &a, const std::pair<idx_t, uint64_t> &b) { return a.first < b.first; });
+		std::vector<uint64_t> collections;
+		std::vector<idx_t> first_rows;
+		std::unordered_set<uint64_t> seen;
+		for (auto &first : firsts) {
+			if (seen.insert(first.second).second) {
+				collections.push_back(first.second);
+				first_rows.push_back(first.first);
+			}
+		}
+		auto fetched = PrefetchHeapCollections(reader, collections,
+		                                       heap_bytes > 0 ? heap_bytes : HeapPrefetchBudget(*file_handle));
+		// The rows before the first collection left out have all of theirs
+		return fetched < collections.size() ? first_rows[fetched] : row_hi;
 	} catch (const std::exception &) {
 		// Only an optimization: HDF5 reads what it needs itself
 		ClearRemoteReadError();
+		return row_hi;
 	}
 }
 
@@ -2136,7 +2210,7 @@ void H5ReaderMultithreaded::PrefetchCategoryHeaps(const std::vector<std::string>
 				                       reader.SizeofAddr(), collections);
 			}
 		}
-		PrefetchHeapCollections(reader, std::move(collections));
+		PrefetchHeapCollections(reader, DistinctInOrder(collections), HeapPrefetchBudget(*file_handle));
 	} catch (const std::exception &) {
 		// Only an optimization: HDF5 reads what it needs itself
 		ClearRemoteReadError();

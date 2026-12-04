@@ -90,6 +90,10 @@ void RegisterAnndataSettings(DBConfig &config) {
 	config.AddExtensionOption("anndata_debug_frame_unit_rows",
 	                          "For testing: rows per unit of an obs/var scan (0: the default, 65536).",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("anndata_debug_heap_prefetch_bytes",
+	                          "For testing: bytes of string heaps an obs/var scan of a remote file prefetches at once "
+	                          "(0: the default, half the HTTP driver's extent cache).",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption(
 	    "anndata_chunk_reader",
 	    "Read X's data and indices by fetching and decoding their chunks outside HDF5, so that "

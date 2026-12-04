@@ -1120,6 +1120,11 @@ public:
 		return config_.concurrency;
 	}
 
+	// Bytes the extent cache holds before it evicts, least recently used first
+	size_t ExtentBudget() const {
+		return std::max<size_t>(size_t(4) * 1024 * 1024, config_.cache_size / 4);
+	}
+
 private:
 	// The transfers of FetchConcurrently and FetchDirect on `multi`. Touches only what does not change after
 	// Open() and atomic counters, so that it may run without the client's lock.
@@ -1235,10 +1240,6 @@ private:
 	// The size of the largest extent stored so far, which bounds how far before an offset FindExtent looks
 	uint64_t max_extent_size_ = 0;
 	std::atomic<uint64_t> extent_bytes_ {0};
-
-	size_t ExtentBudget() const {
-		return std::max<size_t>(size_t(4) * 1024 * 1024, config_.cache_size / 4);
-	}
 
 	void StoreExtent(uint64_t offset, std::vector<uint8_t> data) {
 		max_extent_size_ = std::max<uint64_t>(max_extent_size_, data.size());
@@ -2186,6 +2187,11 @@ bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf
 
 size_t RemoteConcurrency(HttpClient &client) {
 	return client.GetConcurrency();
+}
+
+size_t RemoteExtentBudget(hid_t file) {
+	auto client = GetHttpClient(file);
+	return client ? client->ExtentBudget() : 0;
 }
 
 hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {

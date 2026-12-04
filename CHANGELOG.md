@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **A remote obs/var scan prefetches string heaps only as far as the extent cache holds them.** It prefetched
+  the heap collections of every row whose chunks it prefetched, which for a large string column was many times the
+  cache: they evicted one another, and HDF5 fetched each again as a 1 MiB block. Now the collections of the first
+  rows go first, up to half the cache, and later units prefetch the rest. The first 1,000 obs names of CELLxGENE's
+  "Immune aging project - all cells" from Europe: 136 MB in 505 requests, 82 s → 14 MB, 12.5 s.
 - **`anndata_info` fetches a remote file's layout in a few concurrent rounds.** It walked obs, var, X, obsm, varm,
   layers, obsp, varp, raw and everything nested in uns one HDF5 structure per round trip. It now prefetches the
   object headers, group B-trees, heaps and string attributes a level of the group tree at a time (four levels,

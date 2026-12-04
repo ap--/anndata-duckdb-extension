@@ -196,6 +196,10 @@ bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf
 // The range requests the client keeps in flight
 size_t RemoteConcurrency(HttpClient &client);
 
+// The bytes the extent cache of `file` (PrefetchRemoteExtents) holds before it evicts; 0 if another driver reads it.
+// Call with HDF5's lock held.
+size_t RemoteExtentBudget(hid_t file);
+
 // Takes (and forgets) the read failure the driver recorded on this thread; false if there is none
 bool TakeLastReadFailure(RemoteReadFailure &failure);
 
