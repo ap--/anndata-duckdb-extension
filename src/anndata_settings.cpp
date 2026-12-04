@@ -43,6 +43,18 @@ const SizeSetting SIZE_SETTINGS[] = {
      "Largest read-ahead window in bytes for a sequential read of a remote .h5ad file. 0 (the default) sizes it "
      "from the observed latency and throughput: at least 8 MiB, at most half the cache.",
      &H5FileCache::RemoteConfig::max_readahead, 0, 1024 * GIB},
+    {"anndata_http_idle_connections",
+     "Connections the anndata extension keeps open to remote .h5ad files that no query is reading, for later "
+     "queries to reuse; beyond them, those of the files read least recently are closed when a query ends.",
+     &H5FileCache::RemoteConfig::idle_connections, 0, 65536},
+    {"anndata_http_idle_cache_size",
+     "Bytes of block and extent caches the anndata extension keeps of open remote .h5ad files that no query is "
+     "reading; beyond them, those of the files read least recently are emptied when a query ends.",
+     &H5FileCache::RemoteConfig::idle_cache_size, 0, 1024 * GIB},
+    {"anndata_max_open_files",
+     "The .h5ad files the anndata extension keeps open after the queries that read them, for later queries; "
+     "beyond them, the files read least recently are closed.",
+     &H5FileCache::RemoteConfig::max_open_files, 1, 65536},
 };
 
 template <idx_t INDEX>
@@ -58,9 +70,10 @@ void ValidateSizeSetting(ClientContext &context, SetScope scope, Value &paramete
 	}
 }
 
-const set_option_callback_t SIZE_VALIDATORS[] = {ValidateSizeSetting<0>, ValidateSizeSetting<1>,
-                                                 ValidateSizeSetting<2>, ValidateSizeSetting<3>,
-                                                 ValidateSizeSetting<4>, ValidateSizeSetting<5>};
+const set_option_callback_t SIZE_VALIDATORS[] = {
+    ValidateSizeSetting<0>, ValidateSizeSetting<1>, ValidateSizeSetting<2>,
+    ValidateSizeSetting<3>, ValidateSizeSetting<4>, ValidateSizeSetting<5>,
+    ValidateSizeSetting<6>, ValidateSizeSetting<7>, ValidateSizeSetting<8>};
 
 static_assert(sizeof(SIZE_SETTINGS) / sizeof(SIZE_SETTINGS[0]) == sizeof(SIZE_VALIDATORS) / sizeof(SIZE_VALIDATORS[0]),
               "one validator per size setting");
@@ -89,6 +102,10 @@ void RegisterAnndataSettings(DBConfig &config) {
 	}
 	config.AddExtensionOption("anndata_debug_frame_unit_rows",
 	                          "For testing: rows per unit of an obs/var scan (0: the default, 65536).",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
+	config.AddExtensionOption("anndata_debug_heap_prefetch_bytes",
+	                          "For testing: bytes of string heaps an obs/var scan of a remote file prefetches at once "
+	                          "(0: the default, half the HTTP driver's extent cache).",
 	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption(
 	    "anndata_chunk_reader",

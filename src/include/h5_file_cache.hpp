@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <memory>
@@ -18,6 +19,7 @@
 #endif
 
 #include "h5_handles.hpp"
+#include "h5_format.hpp"
 #include <hdf5.h>
 
 // Include our HTTP VFD for HTTP/HTTPS/S3 URLs
@@ -38,7 +40,7 @@ class H5GlobalLock {
 public:
 	static std::recursive_mutex &GetMutex() {
 		// Never destroyed: H5FileCache's instance is created before this mutex, so it is destroyed after it at exit,
-		// and closing its cached files (H5FileDeleter) takes this lock. A destroyed mutex aborts the process
+		// and closing its cached files (~H5OpenFile) takes this lock. A destroyed mutex aborts the process
 		// ("recursive_mutex lock failed") on every exit after a file was opened.
 		static auto *mu = new std::recursive_mutex();
 		return *mu;
@@ -64,15 +66,24 @@ private:
 	}
 };
 
-struct H5FileDeleter {
-	void operator()(hid_t *id) const {
-		if (id && *id >= 0) {
-			// Force closing of all open objects under this file
-			auto lock = H5GlobalLock::Acquire();
-			H5Fclose(*id);
-		}
-		delete id;
+// An open HDF5 file, and what is kept with it for as long as it stays open
+struct H5OpenFile {
+	explicit H5OpenFile(hid_t id_p) : id(id_p) {
 	}
+	H5OpenFile(const H5OpenFile &) = delete;
+	H5OpenFile &operator=(const H5OpenFile &) = delete;
+	~H5OpenFile() {
+		if (id >= 0) {
+			auto lock = H5GlobalLock::Acquire();
+			H5Fclose(id);
+		}
+	}
+
+	hid_t id;
+	// The HTTP driver's client of a remote file (nullptr otherwise), for as long as the file is open
+	HttpClient *http = nullptr;
+	// The chunk-index B-tree nodes of its matrices read so far (remote files), for later queries' plans
+	H5NodeCache chunk_index_nodes;
 };
 
 class H5FileCache {
@@ -101,6 +112,17 @@ public:
 		size_t retry_throttled_wait_ms = 0;
 		// anndata_remote_io = 'duckdb': read remote files through DuckDB's file system (httpfs) instead of curl
 		bool duckdb_io = false;
+		// What the cache keeps of files that no reader uses (anndata_http_idle_connections,
+		// anndata_http_idle_cache_size, anndata_max_open_files): applied when a reader opens or lets go of a file, so
+		// not part of the fingerprint
+		size_t idle_connections = 256;
+		size_t idle_cache_size = size_t(512) * 1024 * 1024;
+#ifdef __EMSCRIPTEN__
+		// Each file read through DuckDB's file system keeps a 32 MiB cache (h5fd_duckdb_fs.cpp), in a wasm32 worker
+		size_t max_open_files = 8;
+#else
+		size_t max_open_files = 64;
+#endif
 		// The connection opening the file: the destination of request logs, and DuckDB's file system (and secrets)
 		// for duckdb_io. Only used while opening; not part of the fingerprint.
 		ClientContext *context = nullptr;
@@ -124,7 +146,7 @@ public:
 		}
 	};
 
-	static std::shared_ptr<hid_t> Open(const std::string &path, const RemoteConfig *remote_config = nullptr) {
+	static std::shared_ptr<H5OpenFile> Open(const std::string &path, const RemoteConfig *remote_config = nullptr) {
 		static H5FileCache &instance = Instance();
 		std::lock_guard<std::mutex> guard(instance.mu_);
 
@@ -154,13 +176,15 @@ public:
 			}
 		}
 
+		const size_t max_open_files = remote_config ? remote_config->max_open_files : RemoteConfig().max_open_files;
+
 		// Check if we have a cached handle
 		auto it = instance.map_.find(key);
 		if (it != instance.map_.end()) {
 			if (auto sp = it->second.lock()) {
 				// Cached handle still alive - move to front of LRU
 				if (!via_duckdb) {
-					instance.AddToLRU(sp);
+					instance.AddToLRU(sp, max_open_files);
 				}
 				return sp;
 			}
@@ -276,8 +300,12 @@ public:
 			}
 		}
 
-		// Create shared pointer with custom deleter
-		std::shared_ptr<hid_t> handle(new hid_t(file), H5FileDeleter {});
+		auto handle = std::make_shared<H5OpenFile>(file);
+#ifndef DUCKDB_NO_REMOTE_VFD
+		if (is_remote && !via_duckdb) {
+			handle->http = GetRemoteClient(file);
+		}
+#endif
 
 		// Store weak pointer in cache
 		instance.map_[key] = handle;
@@ -285,20 +313,63 @@ public:
 		// Keep handle alive in LRU cache. Not one read through DuckDB's file system: it must not outlive the
 		// connection, and its readers (in the connection's queries) do not.
 		if (!via_duckdb) {
-			instance.AddToLRU(handle);
+			instance.AddToLRU(handle, max_open_files);
 		}
 
 		return handle;
 	}
 
-	// The files that are open now (cached or in use), for anndata_remote_stats()
-	static std::vector<std::shared_ptr<hid_t>> OpenFiles() {
+	// Lets go of a reader's reference to `file`, then trims what the files no reader uses keep, least recently used
+	// first. Connections: while those of all remote files are more than max_idle_connections, each keeps the
+	// connections of its requests in flight at once for reuse, and the files the cache holds open would otherwise
+	// keep them all (curl built on select(), as macOS's, fails once a process has 1024 descriptors open); 0 closes
+	// them all. Caches: while the idle files' block and extent caches hold more than max_idle_cache bytes.
+	static void Release(std::shared_ptr<H5OpenFile> &file, size_t max_idle_connections, uint64_t max_idle_cache) {
 		static H5FileCache &instance = Instance();
 		std::lock_guard<std::mutex> guard(instance.mu_);
-		std::vector<std::shared_ptr<hid_t>> result;
+		file.reset();
+#ifndef DUCKDB_NO_REMOTE_VFD
+		// The files no reader uses, least recently used first: the LRU list alone holds them
+		std::vector<HttpClient *> idle;
+		for (auto it = instance.lru_list_.rbegin(); it != instance.lru_list_.rend(); ++it) {
+			if ((*it)->http && it->use_count() == 1) {
+				idle.push_back((*it)->http);
+			}
+		}
+		int64_t connections = 0;
 		for (auto &entry : instance.map_) {
-			if (auto handle = entry.second.lock()) {
-				result.push_back(std::move(handle));
+			auto open = entry.second.lock();
+			if (open && open->http) {
+				connections += RemoteOpenConnections(*open->http);
+			}
+		}
+		uint64_t idle_cache = 0;
+		for (auto http : idle) {
+			idle_cache += RemoteCachedBytes(*http);
+		}
+		auto lock = H5GlobalLock::Acquire();
+		for (auto http : idle) {
+			if (max_idle_connections == 0 || connections > static_cast<int64_t>(max_idle_connections)) {
+				connections -= CloseRemoteIdleConnections(*http);
+			}
+			if (idle_cache > max_idle_cache) {
+				idle_cache -= DropRemoteCaches(*http);
+			}
+		}
+#else
+		(void)max_idle_connections;
+		(void)max_idle_cache;
+#endif
+	}
+
+	// The files that are open now (cached or in use), for anndata_remote_stats()
+	static std::vector<std::shared_ptr<H5OpenFile>> OpenFiles() {
+		static H5FileCache &instance = Instance();
+		std::lock_guard<std::mutex> guard(instance.mu_);
+		std::vector<std::shared_ptr<H5OpenFile>> result;
+		for (auto &entry : instance.map_) {
+			if (auto file = entry.second.lock()) {
+				result.push_back(std::move(file));
 			}
 		}
 		return result;
@@ -328,17 +399,19 @@ private:
 	H5FileCache &operator=(H5FileCache &&) = delete;
 
 	std::mutex mu_;
-	std::unordered_map<std::string, std::weak_ptr<hid_t>> map_;
+	std::unordered_map<std::string, std::weak_ptr<H5OpenFile>> map_;
 
-	// LRU cache to keep recently-used handles alive (prevents re-opening)
-	static constexpr size_t MAX_CACHED_HANDLES = 8;
-	std::list<std::shared_ptr<hid_t>> lru_list_;
+	// The files kept open after their readers are done (prevents re-opening), most recently used first, each once
+	std::list<std::shared_ptr<H5OpenFile>> lru_list_;
 
-	void AddToLRU(std::shared_ptr<hid_t> handle) {
-		// Add to front of LRU list
-		lru_list_.push_front(handle);
-		// Remove oldest if over limit
-		while (lru_list_.size() > MAX_CACHED_HANDLES) {
+	void AddToLRU(const std::shared_ptr<H5OpenFile> &handle, size_t max_open_files) {
+		auto it = std::find(lru_list_.begin(), lru_list_.end(), handle);
+		if (it != lru_list_.end()) {
+			lru_list_.splice(lru_list_.begin(), lru_list_, it);
+		} else {
+			lru_list_.push_front(handle);
+		}
+		while (lru_list_.size() > std::max<size_t>(max_open_files, 1)) {
 			lru_list_.pop_back();
 		}
 	}

@@ -11,11 +11,15 @@
 
 #include <hdf5.h>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace duckdb {
+
+class H5RawSource;
 
 //! Raw bytes of an open HDF5 file, read past HDF5: through the HTTP driver's caches for a remote file (concurrent
 //! prefetch, then reads from memory). Other drivers are not supported (Valid() is false). Use with HDF5's lock held.
@@ -32,6 +36,9 @@ public:
 	uint8_t SizeofSize() const {
 		return sizeof_size;
 	}
+	uint64_t FileSize() const {
+		return file_size;
+	}
 
 	//! Fetches the (offset, size) ranges concurrently into the cache
 	void Prefetch(const std::vector<std::pair<uint64_t, uint64_t>> &ranges);
@@ -43,6 +50,7 @@ private:
 	bool valid = false;
 	uint8_t sizeof_addr = 8;
 	uint8_t sizeof_size = 8;
+	uint64_t file_size = 0;
 };
 
 //! The address of the object header of the object at `path`, or HADDR_UNDEF
@@ -102,10 +110,49 @@ struct H5Chunk {
 	uint32_t filter_mask = 0;
 };
 
+//! Complete B-tree nodes of a file's chunk indexes, as stored, by address: kept with the open file (H5OpenFile), so
+//! that later reads of its chunk indexes, by later queries, need no requests for the nodes read before. All open
+//! files' caches share a budget (BUDGET bytes); nodes beyond it are not kept. Thread-safe.
+class H5NodeCache {
+public:
+	static constexpr uint64_t BUDGET = uint64_t(512) * 1024 * 1024;
+
+	H5NodeCache() = default;
+	H5NodeCache(const H5NodeCache &) = delete;
+	H5NodeCache &operator=(const H5NodeCache &) = delete;
+	~H5NodeCache();
+
+	//! The node at `address` into out; false if it isn't cached
+	bool Find(uint64_t address, std::vector<uint8_t> &out) const;
+	//! Keeps the node at `address` (its bytes, complete), if the budget allows
+	void Store(uint64_t address, std::vector<uint8_t> node);
+	//! Bytes this cache holds
+	uint64_t Bytes() const;
+	//! Bytes the caches of all open files hold
+	static uint64_t TotalBytes();
+
+private:
+	mutable std::mutex mutex;
+	std::unordered_map<uint64_t, std::vector<uint8_t>> nodes;
+	uint64_t bytes = 0;
+};
+
+//! Element ranges [first, second) of a 1-D dataset, sorted and not overlapping
+using H5ElementRanges = std::vector<std::pair<uint64_t, uint64_t>>;
+
 //! The chunk indexes (v1 B-trees) of several chunked datasets, read a level at a time, each level's nodes
 //! concurrently. Each result is sorted by chunk offset; false where a dataset's index could not be read.
+//! With `source`, the nodes are read from it into buffers of their own, in batches of bounded size: for indexes that
+//! only this parse needs, however many nodes they have. Without, they are read through the reader (the HTTP
+//! driver's extent cache), where HDF5's own reads of the same datasets find them afterwards; a level with more nodes
+//! than that cache holds then costs a request per node evicted before it is parsed. With `cache`, nodes found there
+//! are not read again, and the nodes read are kept there. With `wanted` (per dataset; empty for all of it), only
+//! the branches of a 1-D dataset's B-tree that hold chunks of those elements are read, and its result lists only
+//! the chunks that overlap them (all of those that are stored).
 std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
-                                     std::vector<std::vector<H5Chunk>> &chunks);
+                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source = nullptr,
+                                     H5NodeCache *cache = nullptr,
+                                     const std::vector<H5ElementRanges> *wanted = nullptr);
 
 //! Fetches the object headers of the members of the groups whose object headers are at `group_addresses`, level by
 //! level, each level's reads concurrently: the groups' headers; their symbol table B-tree nodes and local heaps;

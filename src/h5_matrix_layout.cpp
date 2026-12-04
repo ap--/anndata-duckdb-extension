@@ -160,11 +160,103 @@ H5ReaderMultithreaded::MatrixLayout H5ReaderMultithreaded::GetMatrixLayout(const
 	return layout;
 }
 
-void H5ReaderMultithreaded::ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count,
-                                       std::vector<int64_t> &result) {
+std::shared_ptr<H5ArrayPlan> H5ReaderMultithreaded::PlanIndptr(const MatrixLayout &layout,
+                                                               const H5ElementRanges &wanted) {
 	auto h5_lock = Lock();
+	if (!RawSource()) {
+		return nullptr;
+	}
+	try {
+		auto path = layout.path + "/indptr";
+		H5DatasetHandle indptr(*file_handle, path);
+		std::vector<bool> found(1, false);
+		std::vector<std::vector<H5Chunk>> chunks;
+		if (is_remote) {
+			chunks = ReadRemoteChunkIndexes({indptr.get()}, found, nullptr, raw_source.get(), &wanted);
+		}
+		auto plan = std::make_shared<H5ArrayPlan>();
+		if (!H5PlanArray(indptr.get(), path, *plan, found[0] ? &chunks[0] : nullptr, !is_remote) ||
+		    plan->kind == H5ArrayPlan::Kind::FLOAT || wanted.empty() || wanted.back().second > plan->length) {
+			return nullptr;
+		}
+		if (is_remote && plan->chunk_elements > 0) {
+			plan->indexed = wanted;
+		}
+		return plan;
+	} catch (const Exception &) {
+		throw;
+	} catch (const std::exception &) {
+		return nullptr;
+	}
+}
+
+void H5ReaderMultithreaded::ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count,
+                                       std::vector<int64_t> &result, bool past_hdf5) {
 	result.resize(count);
+	if (count == 0) {
+		return;
+	}
+	if (past_hdf5) {
+		auto plan = PlanIndptr(layout, {{start, start + count}});
+		if (plan) {
+			RemoteLogScope log(log_context);
+			H5ReadArrays(
+			    {{plan.get(), start, start + count, PhysicalType::INT64, reinterpret_cast<data_ptr_t>(result.data())}},
+			    *raw_source);
+			return;
+		}
+	}
+	auto h5_lock = Lock();
 	ReadRange1D(*file_handle, layout.path + "/indptr", start, count, H5T_NATIVE_INT64, result.data());
+}
+
+bool H5ReaderMultithreaded::ReadIndptrRows(const MatrixLayout &layout, const std::vector<idx_t> &rows,
+                                           std::vector<std::pair<idx_t, idx_t>> &elements) {
+	if (rows.empty()) {
+		elements.clear();
+		return true;
+	}
+	// Runs of rows close together: rows a to b need indptr[a, b + 2)
+	H5ElementRanges runs;
+	for (auto row : rows) {
+		if (!runs.empty() && row <= runs.back().second) {
+			runs.back().second = row + 2;
+		} else {
+			runs.emplace_back(row, row + 2);
+		}
+	}
+	auto plan = PlanIndptr(layout, runs);
+	if (!plan) {
+		return false;
+	}
+	std::vector<idx_t> run_offsets;
+	idx_t total = 0;
+	for (auto &run : runs) {
+		run_offsets.push_back(total);
+		total += run.second - run.first;
+	}
+	std::vector<int64_t> values(total);
+	std::vector<H5ArrayRead> reads;
+	reads.reserve(runs.size());
+	for (idx_t k = 0; k < runs.size(); k++) {
+		reads.push_back({plan.get(), runs[k].first, runs[k].second, PhysicalType::INT64,
+		                 reinterpret_cast<data_ptr_t>(values.data() + run_offsets[k])});
+	}
+	{
+		// Past HDF5 and its lock
+		RemoteLogScope log(log_context);
+		H5ReadArrays(reads, *raw_source);
+	}
+	elements.resize(rows.size());
+	idx_t k = 0;
+	for (idx_t i = 0; i < rows.size(); i++) {
+		while (rows[i] + 1 >= runs[k].second) {
+			k++;
+		}
+		auto at = run_offsets[k] + (rows[i] - runs[k].first);
+		elements[i] = {static_cast<idx_t>(values[at]), static_cast<idx_t>(values[at + 1])};
+	}
+	return true;
 }
 
 H5RawSource *H5ReaderMultithreaded::RawSource() {
@@ -184,7 +276,9 @@ H5RawSource *H5ReaderMultithreaded::RawSource() {
 
 std::vector<std::vector<H5Chunk>> H5ReaderMultithreaded::ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
                                                                                 std::vector<bool> &found,
-                                                                                std::vector<H5DatasetLayout> *layouts) {
+                                                                                std::vector<H5DatasetLayout> *layouts,
+                                                                                H5RawSource *source,
+                                                                                const H5ElementRanges *wanted) {
 	std::vector<std::vector<H5Chunk>> result(datasets.size());
 	found.assign(datasets.size(), false);
 	if (layouts) {
@@ -205,6 +299,7 @@ std::vector<std::vector<H5Chunk>> H5ReaderMultithreaded::ReadRemoteChunkIndexes(
 	reader.Prefetch(headers);
 	std::vector<idx_t> indexed;
 	std::vector<H5DatasetLayout> chunked;
+	std::vector<H5ElementRanges> chunked_wanted;
 	for (idx_t i = 0; i < datasets.size(); i++) {
 		std::vector<H5HeaderMessage> messages;
 		H5DatasetLayout layout;
@@ -218,10 +313,12 @@ std::vector<std::vector<H5Chunk>> H5ReaderMultithreaded::ReadRemoteChunkIndexes(
 		if (layout.kind == H5DatasetLayout::Kind::CHUNKED_BTREE1) {
 			indexed.push_back(i);
 			chunked.push_back(std::move(layout));
+			chunked_wanted.push_back(wanted ? *wanted : H5ElementRanges());
 		}
 	}
 	std::vector<std::vector<H5Chunk>> chunks;
-	auto ok = H5ReadChunkIndexes(reader, chunked, chunks);
+	auto ok = H5ReadChunkIndexes(reader, chunked, chunks, source,
+	                             source && open_file ? &open_file->chunk_index_nodes : nullptr, &chunked_wanted);
 	for (idx_t k = 0; k < indexed.size(); k++) {
 		if (ok[k]) {
 			found[indexed[k]] = true;
@@ -231,7 +328,7 @@ std::vector<std::vector<H5Chunk>> H5ReaderMultithreaded::ReadRemoteChunkIndexes(
 	return result;
 }
 
-void H5ReaderMultithreaded::PlanSparseArrays(MatrixLayout &layout) {
+void H5ReaderMultithreaded::PlanSparseArrays(MatrixLayout &layout, const H5ElementRanges *elements) {
 	layout.indices_plan.reset();
 	layout.data_plan.reset();
 	if (layout.format == MatrixLayout::Format::DENSE) {
@@ -247,8 +344,13 @@ void H5ReaderMultithreaded::PlanSparseArrays(MatrixLayout &layout) {
 		H5DatasetHandle data(*file_handle, paths[1]);
 		std::vector<bool> found(2, false);
 		std::vector<std::vector<H5Chunk>> chunks;
+		// Remotely, only the chunks of the elements to read: the rest of a large matrix's index is most of it
+		const bool partial = is_remote && elements && !elements->empty();
 		if (is_remote) {
-			chunks = ReadRemoteChunkIndexes({indices.get(), data.get()}, found);
+			// Only the reads past HDF5 use these indexes: their nodes need not stay in the HTTP driver's caches, and
+			// are kept with the open file instead, for later queries
+			chunks = ReadRemoteChunkIndexes({indices.get(), data.get()}, found, nullptr, raw_source.get(),
+			                                partial ? elements : nullptr);
 		}
 		std::shared_ptr<H5ArrayPlan> plans[2];
 		hid_t datasets[2] = {indices.get(), data.get()};
@@ -258,6 +360,9 @@ void H5ReaderMultithreaded::PlanSparseArrays(MatrixLayout &layout) {
 			if (!H5PlanArray(datasets[i], paths[i], *plans[i], found[i] ? &chunks[i] : nullptr, !is_remote) ||
 			    plans[i]->length < layout.n_elements) {
 				return;
+			}
+			if (partial && plans[i]->chunk_elements > 0) {
+				plans[i]->indexed = *elements;
 			}
 		}
 		layout.indices_plan = std::move(plans[0]);

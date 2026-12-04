@@ -167,6 +167,14 @@ To minimize HTTP round-trips:
    - Cache recent blocks (e.g., 1MB blocks)
    - Evict least-recently-used when cache full
 
+4. **Metadata misses fetch small extents.** `H5FD_http_read()` gets HDF5's memory type. A read of HDF5's own
+   structures (superblock, B-tree nodes, local heaps, object headers: every type but raw data, which global heaps
+   are passed as) that misses both caches fetches 64 KiB around it, from 4 KiB below, into the extent cache, not
+   whole blocks: the structures are small and scattered through large files, and a 1 MiB block each fetched mostly
+   unrelated bytes. A miss within 64 KiB after one of the last four such extents is a walk through consecutive
+   structures, and takes the block path with read-ahead. `anndata_info` of a 12.7 GB CELLxGENE file fetched
+   507 MB in 485 requests, now 44 MB (16 MB of it the prefetch on open) in 302.
+
 ### Configuration
 
 The implemented settings (sizes in bytes) are listed under [Read-Ahead](#read-ahead):
@@ -510,6 +518,13 @@ B-tree levels hold hundreds of nodes). Everything here only prefetches: a
 structure the parser does not know (dense fractal-heap groups, say) is skipped, and HDF5 still reads and checks
 everything itself, now mostly from memory.
 
+`anndata_info` walks the whole file's layout: the root's groups, obs/var index datasets, X and raw/X, obsm,
+varm, layers, obsp, varp, raw/var and every entry nested in uns. `PrefetchGroupTree` repeats the steps above a
+level at a time from the root, each level's members becoming the next level's groups (a dataset has none), down
+to four levels below the root and at most 2048 objects. On CELLxGENE's 12.7 GB "Immune aging project - all
+cells", HDF5's reads that missed the caches, each a round trip, went from 286 of 684 to 28 of 3262, and the call
+from 104 s to 37 s from Europe (77 s in AWS us-east-1 before either change).
+
 Extents may overlap: ranges merged across a gap in one prefetch can span smaller extents of an earlier one, so a
 lookup considers every extent that starts within the largest extent's size before the offset, not just the last
 one starting before it. Eviction is least recently used, a hit or a prefetch that finds an extent counting as a
@@ -556,6 +571,34 @@ connection's queries.
 
 It is not the default: httpfs reads one range at a time per handle. A full `anndata_scan_x_long` of the 242 MB
 file at 90 ms took 32 s, against 6.1 s through the curl driver; the obs scan 2.7 s against 0.5 s.
+
+### Connections
+
+Each open file's client keeps the connections of its requests for reuse: its own handle's (opening, single
+reads), its multi handle's (read-ahead and extent prefetches, at most max(concurrency, min(16 × concurrency,
+128)) in flight, `CURLMOPT_MAXCONNECTS` as many), and one pooled multi handle per thread reading past HDF5
+(`FetchDirect`, `concurrency` each); a wider burst (B-tree nodes) runs on a multi handle closed after it. curl's
+default keeps every connection a multi handle ever had once its transfers are removed, so at a concurrency of 32
+a file kept 512 after an extent prefetch, and eight open files a process's sockets past 1024, where curl built
+on `select()` (macOS's) fails every transfer (`CURLM_UNRECOVERABLE_POLL`).
+
+`curl` reports each connection's sockets to `OPENSOCKETFUNCTION`/`CLOSESOCKETFUNCTION` callbacks, which count
+them per client (`anndata_remote_stats().open_connections`, the same as `lsof`). When a reader lets go of a file,
+`H5FileCache::Release` totals them over the open files, and while that exceeds `anndata_http_idle_connections`
+(256), closes the connections of the files no reader uses, least recently used first: their multi handles are
+cleaned up and their own handle replaced by a copy without its connection (`curl_easy_duphandle`). 0 closes those
+of every idle file. After 4,857 scattered cells of a 36 GB file with 4 threads and a concurrency of 32, one file
+held 115 sockets.
+
+### Open files
+
+`H5FileCache` keeps `anndata_max_open_files` files open after their readers are done (64; 8 in WASM, where each
+file read through DuckDB's file system keeps a 32 MiB cache), most recently used first, each listed once: every
+open moves the file to the front. It used to add it again instead, so that a query opening a file for its bind and
+its scan took two of 8 places, and a query over 12 files opened each about four times. The same release pass as
+for connections empties the block and extent caches of the least recently used idle files while those caches
+hold more than `anndata_http_idle_cache_size` (512 MiB, as much as 8 files at the default cache size held), so
+that more open files don't mean more memory.
 
 ### Retries and read errors
 

@@ -124,6 +124,8 @@ static unique_ptr<FunctionData> RemoteStatsBind(ClientContext &context, TableFun
 	add("latency_ms", LogicalType::DOUBLE);
 	add("throughput_mb_s", LogicalType::DOUBLE);
 	add("max_readahead", LogicalType::UBIGINT);
+	add("chunk_index_bytes", LogicalType::UBIGINT);
+	add("open_connections", LogicalType::UBIGINT);
 	return make_uniq<TableFunctionData>();
 }
 
@@ -134,7 +136,7 @@ static unique_ptr<GlobalTableFunctionState> RemoteStatsInit(ClientContext &conte
 	auto lock = H5GlobalLock::Acquire();
 	for (auto &file : files) {
 		RemoteFileStats stats;
-		if (!GetRemoteFileStats(*file, stats)) {
+		if (!GetRemoteFileStats(file->id, stats)) {
 			continue;
 		}
 		result->rows.push_back(
@@ -143,7 +145,8 @@ static unique_ptr<GlobalTableFunctionState> RemoteStatsInit(ClientContext &conte
 		     Value::UBIGINT(stats.cache_hit_reads), Value::UBIGINT(stats.bytes_read), Value::UBIGINT(stats.requests),
 		     Value::UBIGINT(stats.bytes_fetched), Value::UBIGINT(stats.retries), Value::UBIGINT(stats.failed_reads),
 		     Value::DOUBLE(stats.latency_seconds * 1000), Value::DOUBLE(stats.throughput / 1e6),
-		     Value::UBIGINT(stats.max_readahead)});
+		     Value::UBIGINT(stats.max_readahead), Value::UBIGINT(file->chunk_index_nodes.Bytes()),
+		     Value::UBIGINT(stats.open_connections)});
 	}
 	std::sort(result->rows.begin(), result->rows.end(),
 	          [](const vector<Value> &a, const vector<Value> &b) { return a[0].ToString() < b[0].ToString(); });

@@ -117,16 +117,24 @@ public:
 	void IndexFrameColumns(const std::vector<FrameColumn *> &columns);
 	//! Remote files: fetches the chunks that hold rows [row_lo, row_min_hi) of the columns' datasets, and of the
 	//! rows after them up to row_max_hi while the bytes stay within max_bytes, concurrently, before the reads of
-	//! those rows ask for them one at a time. Returns the row up to which they are fetched.
+	//! those rows ask for them one at a time; then the string heaps of those rows, up to heap_bytes (0: half the
+	//! HTTP driver's extent cache), the first rows' first. Returns the row up to which both are fetched.
 	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi,
-	                        idx_t max_bytes);
+	                        idx_t max_bytes, idx_t heap_bytes = 0);
 	//! Remote files, for listed rows (sorted, from row_lo, known up to rows_hi: obs_idx := or those a filter left):
 	//! when the ones in [row_lo, row_min_hi) need at least half the range's chunk bytes, fetches as the range
 	//! overload (the rows are spread over the range, and likely over the rows after it too). Otherwise fetches their
 	//! chunks and those of the listed rows after them, up to rows_hi, while the bytes stay within max_bytes.
 	//! Returns the row up to which the rows' chunks are fetched.
 	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, const idx_t *rows, idx_t row_count,
-	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes);
+	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes,
+	                        idx_t heap_bytes = 0);
+
+	//! Remote files: fetches the object headers of the objects in the group at `root`, down to `levels` below it, a
+	//! level per round of concurrent requests (at most max_objects of them), with the B-tree nodes, heaps and
+	//! string attributes HDF5 reads to find and describe them: before reads that walk the tree (anndata_info),
+	//! which HDF5 would otherwise make a structure per round trip
+	void PrefetchGroupTree(const std::string &root, idx_t levels, idx_t max_objects);
 
 	// Read data
 	void ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);
@@ -313,11 +321,20 @@ public:
 
 	// Plans a sparse matrix's indices and data for ReadSparseElements to read past HDF5 (h5_chunk_reader.hpp), so
 	// that threads fetch and decode their elements in parallel; leaves the plans null where HDF5 must read them.
-	// Remote files: the chunk indexes are read a B-tree level at a time. Call before threads read the matrix.
-	void PlanSparseArrays(MatrixLayout &layout);
+	// Remote files: the chunk indexes are read a B-tree level at a time, with `elements` (sorted, not overlapping)
+	// only the branches that hold those elements' chunks, and the plans then read only those elements. Call before
+	// threads read the matrix.
+	void PlanSparseArrays(MatrixLayout &layout, const H5ElementRanges *elements = nullptr);
 
-	// indptr[start, start + count) of a sparse matrix, as int64
-	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result);
+	// indptr[start, start + count) of a sparse matrix, as int64: with `past_hdf5`, read past HDF5 where its storage
+	// allows (remotely with only that part of its chunk index), else through HDF5
+	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result,
+	                bool past_hdf5 = false);
+	// The elements [indptr[row], indptr[row + 1]) of the listed rows (sorted, unique) of a CSR matrix, read past
+	// HDF5: only the parts of indptr, and remotely of its chunk index, that hold them. False if HDF5 must read
+	// indptr (ReadIndptr).
+	bool ReadIndptrRows(const MatrixLayout &layout, const std::vector<idx_t> &rows,
+	                    std::vector<std::pair<idx_t, idx_t>> &elements);
 
 	// Elements [lo, hi) of a sparse matrix: their column (CSR) or row (CSC) indices, and their values as
 	// layout.value_type (values holds hi - lo values of that type). With planned arrays, past HDF5, from `fetched`
@@ -357,21 +374,31 @@ private:
 	std::shared_ptr<H5RawSource> raw_source;
 	bool raw_source_made = false;
 	H5RawSource *RawSource();
-	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time (the nodes stay in the
-	// HTTP driver's extent cache); found is false where they could not be read so (contiguous storage, or another
-	// index). With `layouts`, also each dataset's layout message (Kind::UNSUPPORTED if unread). With HDF5's lock held.
+	// A plan of a sparse matrix's indptr for reads past HDF5 of the elements `wanted` (sorted, not overlapping;
+	// remotely only their part of its chunk index is read), or null if HDF5 must read it
+	std::shared_ptr<H5ArrayPlan> PlanIndptr(const MatrixLayout &layout, const H5ElementRanges &wanted);
+	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time; found is false where they
+	// could not be read so (contiguous storage, or another index). With `layouts`, also each dataset's layout message
+	// (Kind::UNSUPPORTED if unread). Without `source`, the nodes stay in the HTTP driver's extent cache, for HDF5's
+	// own reads of the datasets; with it, they are read from it, and kept with the open file for later queries'
+	// plans (see H5ReadChunkIndexes). With `wanted`, only the chunks of those elements of each dataset. With HDF5's
+	// lock held.
 	std::vector<std::vector<H5Chunk>> ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
 	                                                         std::vector<bool> &found,
-	                                                         std::vector<H5DatasetLayout> *layouts = nullptr);
+	                                                         std::vector<H5DatasetLayout> *layouts = nullptr,
+	                                                         H5RawSource *source = nullptr,
+	                                                         const H5ElementRanges *wanted = nullptr);
 	// Remote files, before reading the categories of the categorical columns among `groups`: fetches the global
 	// heap collections that hold them, all at once. Their heap IDs are read and decoded past HDF5 first (through
 	// the extent cache, so that HDF5 then finds the chunk index and the chunks there too). With HDF5's lock held.
 	void PrefetchCategoryHeaps(const std::vector<std::string> &groups);
 	// Remote files, after the chunks of rows [row_lo, row_hi) (or of the listed rows [rows, rows_end) among them)
 	// are prefetched: fetches the global heap collections that hold those rows' strings in the columns with
-	// `strings` plans, all at once, decoding the heap IDs from the prefetched chunks. With HDF5's lock held.
-	void PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi, const idx_t *rows,
-	                         const idx_t *rows_end);
+	// `strings` plans, at once, decoding the heap IDs from the prefetched chunks. Only up to heap_bytes (0: half the
+	// extent cache), those of the first rows first; returns the row before which every row's are fetched. With
+	// HDF5's lock held.
+	idx_t PrefetchStringHeaps(const std::vector<FrameColumn *> &columns, idx_t row_lo, idx_t row_hi, const idx_t *rows,
+	                          const idx_t *rows_end, idx_t heap_bytes);
 
 	// Helper to set value in vector based on type
 	static void SetTypedValue(Vector &vec, idx_t row, double value);
@@ -391,8 +418,13 @@ private:
 	void ReadDenseMatrix(const std::string &path, idx_t obs_start, idx_t obs_count, idx_t var_start, idx_t var_count,
 	                     std::vector<double> &values);
 
-	// File handle using shared cache
+	// The file, shared through H5FileCache, and its handle (sharing its ownership)
+	std::shared_ptr<H5OpenFile> open_file;
 	std::shared_ptr<hid_t> file_handle;
+	// anndata_http_idle_connections and anndata_http_idle_cache_size when the reader was made, applied when it lets
+	// go of the file
+	size_t max_idle_connections = 256;
+	uint64_t max_idle_cache = uint64_t(512) * 1024 * 1024;
 	std::string file_path;
 
 	// Helper methods

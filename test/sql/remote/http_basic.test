@@ -614,3 +614,399 @@ SELECT count(*) FROM (
 
 statement ok
 RESET threads;
+
+# =============================================================================
+# Test 25: Chunk indexes of other shapes, read past HDF5 a level at a time: B-trees 6 levels deep (istore_k 2), and
+# nodes larger than their first read (istore_k 256). layers/corrupt holds a flipped byte in its last chunk, which
+# only a read that found that chunk in the parsed index reports.
+# =============================================================================
+
+statement ok
+SET threads = 4;
+
+foreach shape deep wide
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_{shape}.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_{shape}.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_{shape}.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_{shape}.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_{shape}.h5ad', obs_idx := [0, 7, 150, 151, 298, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_{shape}.h5ad', obs_idx := [0, 7, 150, 151, 298, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_{shape}.h5ad', obs_idx := [0, 7, 150, 151, 298, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_{shape}.h5ad', obs_idx := [0, 7, 150, 151, 298, 299]))
+);
+----
+0
+
+statement error
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_{shape}.h5ad', matrix := 'layers/corrupt');
+----
+(elements from 3040): Fletcher-32 checksum mismatch
+
+endloop
+
+statement ok
+RESET threads;
+
+# =============================================================================
+# Test 26: The chunk-index nodes a plan reads stay with the open file, so a later query's plan of the same cells
+# needs no requests for them: at least one per level of the six-level B-trees fewer
+# =============================================================================
+
+# A changed setting opens the file again, without the nodes of Test 25's queries
+statement ok
+SET anndata_http_cache_size = 33554432;
+
+statement ok
+SELECT count(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad');
+
+statement ok
+SET VARIABLE requests_0 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 33554432);
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [5]);
+----
+9
+
+statement ok
+SET VARIABLE requests_1 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 33554432);
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [5]);
+----
+9
+
+statement ok
+SET VARIABLE requests_2 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 33554432);
+
+query I
+SELECT (getvariable('requests_1') - getvariable('requests_0')) - (getvariable('requests_2') - getvariable('requests_1')) >= 6;
+----
+true
+
+statement ok
+RESET anndata_http_cache_size;
+
+# =============================================================================
+# Test 27: A plan reads only the branches of the chunk indexes that hold the selected cells' chunks, and adds the
+# others when a later query needs them
+# =============================================================================
+
+statement ok
+SET anndata_http_cache_size = 50331648;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299]))
+);
+----
+0
+
+statement ok
+SET VARIABLE index_bytes_1 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 50331648);
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298]))
+);
+----
+0
+
+statement ok
+SET VARIABLE index_bytes_2 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 50331648);
+
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad'))
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad');
+----
+true
+
+statement ok
+SET VARIABLE index_bytes_3 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 50331648);
+
+# Three cells' paths through the B-trees are a small part of them; more cells add to them
+query II
+SELECT getvariable('index_bytes_1') * 4 < getvariable('index_bytes_3'),
+       getvariable('index_bytes_1') < getvariable('index_bytes_2') AND getvariable('index_bytes_2') < getvariable('index_bytes_3');
+----
+true	true
+
+statement ok
+RESET anndata_http_cache_size;
+
+# =============================================================================
+# Test 28: Listed rows read only their indptr entries past HDF5, in runs of rows close together (consecutive, a
+# row apart, isolated, the last row); CSC and row ranges read indptr past HDF5 whole
+# =============================================================================
+
+statement ok
+SET threads = 4;
+
+foreach matrix X layers/counts_csc
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700)
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700)
+);
+----
+0
+
+endloop
+
+statement ok
+RESET threads;
+
+# =============================================================================
+# Test 29: A miss of HDF5's metadata (here its first read, the superblock, without a prefetch on open) fetches a
+# 64 KiB extent around it, not a 1 MiB block (all of this 0.9 MB file)
+# =============================================================================
+
+statement ok
+SET anndata_http_prefetch_on_open = 0;
+
+statement ok
+CALL enable_logging('HTTP', storage = 'memory');
+
+query I
+SELECT count(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+3000
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT TRY_CAST(regexp_extract(message, 'bytes=(\d+)-(\d+)', 2) AS BIGINT) + 1 <= 65536
+FROM duckdb_logs
+WHERE type = 'HTTP' AND message LIKE '%test_large_sparse.h5ad%' AND message LIKE '%GET%'
+ORDER BY timestamp
+LIMIT 1;
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_obs('test/data/test_large_sparse.h5ad'))
+FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad') o
+JOIN anndata_scan_obs('test/data/test_large_sparse.h5ad') l USING (obs_idx);
+----
+true
+
+statement ok
+RESET anndata_http_prefetch_on_open;
+
+# =============================================================================
+# Test 30: anndata_info fetches a remote file's groups and their members in a few concurrent rounds first, so few
+# of HDF5's own reads miss (each miss is a round trip of its own): 3 here, 8 without (no prefetch on open, 16 KiB
+# blocks, so that the file isn't cached whole)
+# =============================================================================
+
+statement ok
+SET anndata_http_prefetch_on_open = 0;
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+# A cache size of its own tells this file's handle apart from the others the cache keeps open
+statement ok
+SET anndata_http_cache_size = 25165824;
+
+query II
+SELECT property, value FROM anndata_info('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+WHERE property IN ('n_obs', 'obsm_keys', 'tables')
+ORDER BY property;
+----
+n_obs	100
+obsm_keys	X_pca, X_tsne, X_umap
+tables	obs, var, info, X, obsm_X_pca, obsm_X_tsne, obsm_X_umap, varm_PCs, varm_gene_loadings, layers_normalized, layers_raw_counts, obsp_connectivities, obsp_distances, varp_correlations, uns
+
+query I
+SELECT reads - cache_hit_reads <= 4 FROM anndata_remote_stats() WHERE url LIKE '%test_comprehensive.h5ad' AND cache_size = 25165824;
+----
+true
+
+statement ok
+RESET anndata_http_prefetch_on_open;
+
+statement ok
+RESET anndata_http_block_size;
+
+statement ok
+RESET anndata_http_cache_size;
+
+# =============================================================================
+# Test 31: An obs scan prefetches a remote string column's heap collections only up to its budget, the first rows'
+# first, and the units after the row where it stopped prefetch theirs when they come. Here one collection at a time
+# (of the three of test_large_sparse's obs index) in units of 700 rows: every row's string, as the local file has it
+# =============================================================================
+
+statement ok
+SET anndata_debug_heap_prefetch_bytes = 1;
+
+statement ok
+SET anndata_debug_frame_unit_rows = 700;
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad'))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad')
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad'))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [3, 900, 1499, 1500, 2100, 2999])
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (3, 900, 1499, 1500, 2100, 2999))
+    UNION ALL
+    (SELECT * FROM anndata_scan_obs('test/data/test_large_sparse.h5ad') WHERE obs_idx IN (3, 900, 1499, 1500, 2100, 2999)
+     EXCEPT ALL SELECT * FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [3, 900, 1499, 1500, 2100, 2999]))
+);
+----
+0
+
+statement ok
+RESET anndata_debug_heap_prefetch_bytes;
+
+statement ok
+RESET anndata_debug_frame_unit_rows;
+
+statement ok
+RESET anndata_http_block_size;
+
+# =============================================================================
+# Test 32: A file's connections stay open for the next query, unless the files no query reads hold more than
+# anndata_http_idle_connections: then those of the least recently read files close when a query ends. (This test
+# server closes every connection after its answer, so only closing them all, and reading on, can be seen here.)
+# =============================================================================
+
+statement ok
+SET threads = 4;
+
+statement ok
+SET anndata_http_idle_connections = 0;
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [4, 5]);
+----
+true
+
+query I
+SELECT sum(open_connections) FROM anndata_remote_stats() WHERE url LIKE '%test_large_sparse.h5ad';
+----
+0
+
+# ... and the next query opens new ones
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [6, 7]))
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [6, 7]);
+----
+true
+
+statement ok
+RESET anndata_http_idle_connections;
+
+statement ok
+RESET threads;
+
+# =============================================================================
+# Test 33: The file cache lists each file once, however often queries open it, and keeps anndata_max_open_files of
+# them open: A, B, A, A, C with room for three keeps all three (listing A once per open pushed B out)
+# =============================================================================
+
+statement ok
+SET anndata_max_open_files = 3;
+
+foreach file test_large_sparse test_chunk_btrees_deep test_large_sparse test_large_sparse test_chunk_btrees_wide
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/{file}.h5ad', obs_idx := [1, 2]);
+----
+true
+
+endloop
+
+query I
+SELECT count(*) FROM anndata_remote_stats()
+WHERE url LIKE '%test_large_sparse.h5ad' OR url LIKE '%test_chunk_btrees_deep.h5ad' OR url LIKE '%test_chunk_btrees_wide.h5ad';
+----
+3
+
+statement ok
+RESET anndata_max_open_files;
+
+# =============================================================================
+# Test 34: The files no query reads keep their block and extent caches up to anndata_http_idle_cache_size; beyond,
+# those of the least recently read files are emptied when a query ends
+# =============================================================================
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [3]);
+----
+true
+
+query I
+SELECT max(cached_bytes) > 0 FROM anndata_remote_stats() WHERE url LIKE '%test_large_sparse.h5ad';
+----
+true
+
+statement ok
+SET anndata_http_idle_cache_size = 0;
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [4]);
+----
+true
+
+query I
+SELECT sum(cached_bytes) FROM anndata_remote_stats() WHERE url LIKE '%test_large_sparse.h5ad';
+----
+0
+
+# ... and the next query reads what it needs again
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [5, 6]))
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [5, 6]);
+----
+true
+
+statement ok
+RESET anndata_http_idle_cache_size;

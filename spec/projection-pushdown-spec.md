@@ -210,6 +210,15 @@ string column's units a chain of 1 MiB block reads. With the chunk reader (`h5_c
   fetched in one round.
 - A collection larger than its first 4 KiB is prefetched whole, in a second round, so that one extent holds
   HDF5's read of it.
+- **Bounded to half the extent cache** (`PrefetchHeapCollections`; `anndata_debug_heap_prefetch_bytes` for
+  tests), the collections of the first rows first. A unit prefetches the chunks of the units after it while they
+  fit in 4 MB, and their rows' collections can be many times more than the extent cache holds: CELLxGENE's
+  "Immune aging project - all cells" has its 1.28M obs index chunks in 4 MB and ~42 MB of 64 KiB collections,
+  which evicted one another before HDF5 read them, each then fetched again as a 1 MiB block. Collections are
+  ranked by the first row that needs them (row-major across columns); the first one's size sizes the round that
+  reads their headers, since collections next to one another merge into ranges of all their bytes; and
+  `PrefetchFrameRows` returns the row before which every row's are fetched, so that later units prefetch theirs.
+  Its index's first 1,000 values from Europe: 136 MB in 505 requests, 82 s → 14 MB, 12.5 s.
 
 400k cells × 130 categorical columns over a 90 ms link: 20 columns 3.2 s → 2.1 s, all columns 8.5 s → 5.0 s,
 the `_index` and `observation_joinid` string columns 2.6 s → 2.0 s, `DESCRIBE` 1.7 s → 1.2 s (with 16 × the

@@ -107,7 +107,7 @@ Each file is planned into **units**: contiguous element ranges that one thread r
 
 | Format | Majors | Units |
 |---|---|---|
-| CSR | selected rows | read indptr once for `[first, last + 1]` of the selection; consecutive rows join a unit while the gap of unselected elements is ≤ `MAX_GAP_ELEMENTS` (64K) and the unit ≤ `TARGET_UNIT_ELEMENTS` (512K) |
+| CSR | selected rows | listed rows: only their indptr entries, past HDF5 in runs of rows at most one apart (`ReadIndptrRows`; through HDF5, `[first, last + 1]` of the selection); a row range: indptr once for it. Consecutive rows join a unit while the gap of unselected elements is ≤ `MAX_GAP_ELEMENTS` (64K) and the unit ≤ `TARGET_UNIT_ELEMENTS` (512K) |
 | dense | selected rows | same, with row r at elements `[r·n_var, (r+1)·n_var)`; whole row blocks are read |
 | CSC | columns | whole indptr, units of ~512K elements; rows are scattered through every column, so a selection is a membership test while emitting |
 
@@ -173,12 +173,28 @@ fast. Now HDF5 only plans, and the threads read the data:
 - **Plan** (`PlanSparseArrays`, once per file, under the lock): for `indices` and `data`, the element type, the
   filter pipeline, contiguous or chunked storage, and the chunk list. Locally HDF5 lists the chunks
   (`H5Dchunk_iter`); remotely `H5ReadChunkIndexes` reads the v1 B-tree a level at a time, each level's nodes
-  concurrently (128 small requests in flight), since HDF5 would read them a node per round trip.
+  concurrently (at least 128 small requests in flight), since HDF5 would read them a node per round trip. The
+  nodes go into buffers of their own, 8,192 at a time, not the HTTP driver's extent cache: that holds ~4,000
+  node reads at its default size, and a larger level (MSSM_Cohort's leaves are ~50,000) evicted its own nodes
+  before they were parsed, each then fetched again as a 1 MiB block per round trip. The nodes read stay with the
+  open file (`H5OpenFile::chunk_index_nodes`, complete nodes by address, at most 512 MB across all open files),
+  so a later query's plan of the same matrix, such as the next batch of cells, reads none of them again. A CSR
+  plan is made after `indptr` is read, for the selected rows' elements only: `H5ReadChunkIndexes` descends only
+  into the children whose key span holds chunks of them (key *i* to key *i + 1* plus a chunk; the right-most child
+  unbounded), and the plans record those element ranges (`H5ArrayPlan::indexed`), outside which a read is an
+  internal error rather than zeros. One MSSM_Cohort cell's plan reads 11.8 KB of index, not its ~50,000 nodes.
+  A file without selected rows isn't planned. CSC plans stay whole, since every column holds selected rows.
+- **indptr** is read past HDF5 the same way (`PlanIndptr`), when the chunk reader is on: listed CSR rows read only
+  the runs of indptr entries they need, and remotely only those runs' part of its chunk index; row ranges and CSC
+  read their span. Through HDF5, MSSM_Cohort's 4,857 scattered cells read 4.1M entries (33 MB) a B-tree node and
+  a chunk per round trip.
 - **Fetch** without the lock: locally with positional reads (DuckDB's local file system), remotely with the HTTP
   client's `FetchDirect`. It takes a curl multi handle from a pool, so that its connections stay warm, and runs
   the transfers without the client's lock, so that threads' fetches overlap. Ranges merge across 64 KiB gaps and
-  split into pieces of at least 256 KiB, so that the requests in flight are used. Ranges that failed go through
-  the client's `Read`, which retries.
+  split into pieces of at least 256 KiB, so that the requests in flight are used. A burst wider than the file's
+  concurrency (B-tree nodes) runs on a multi handle closed after it, so that its connections don't stay open
+  (macOS's curl waits with `select()`, which fails at 1024 file descriptors); what it missed is fetched again at
+  the file's concurrency. Ranges that still failed go through the client's `Read`, which retries.
 - **Decode** on the scan's thread: deflate (zlib), shuffle, Fletcher-32 (both byte orders HDF5 accepts) and LZF,
   last filter first, skipping the ones a chunk's filter mask names. Chunks never written read as zeros. The
   elements are converted to the output type (`indices` to int64, `data` to the scan's value type).

@@ -159,6 +159,7 @@ struct RemoteFileStats {
 	double latency_seconds = 0;
 	double throughput = 0; // bytes per second per connection
 	uint64_t max_readahead = 0;
+	uint64_t open_connections = 0; // sockets open now: in use, and kept for reuse
 };
 
 // Counters of `file` if the HTTP driver reads it; false otherwise. Call with HDF5's lock held.
@@ -185,14 +186,32 @@ HttpClient *GetRemoteClient(hid_t file);
 
 // Fetches the (offset, size) ranges of the client's file concurrently, without HDF5's lock and past the driver's
 // caches, and calls arrived(index, data) for each that came back whole. The others are left to ReadRemoteRange.
+// Keeps up to max_in_flight requests in flight (0: the client's concurrency).
 void FetchRemoteRanges(HttpClient &client, const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
-                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived);
+                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived,
+                       size_t max_in_flight = 0);
 
 // Reads bytes through the client's caches, with retries, from any thread; false on failure (TakeLastReadFailure)
 bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf);
 
 // The range requests the client keeps in flight
 size_t RemoteConcurrency(HttpClient &client);
+
+// The sockets the client's connections hold open now, in use or kept for reuse
+int64_t RemoteOpenConnections(HttpClient &client);
+
+// Closes the connections the client keeps for reuse, while nothing reads its file; returns how many it closed
+int64_t CloseRemoteIdleConnections(HttpClient &client);
+
+// Bytes of the file the client's block and extent caches hold
+uint64_t RemoteCachedBytes(HttpClient &client);
+
+// Empties the client's block and extent caches, while nothing reads its file; returns the bytes freed
+uint64_t DropRemoteCaches(HttpClient &client);
+
+// The bytes the extent cache of `file` (PrefetchRemoteExtents) holds before it evicts; 0 if another driver reads it.
+// Call with HDF5's lock held.
+size_t RemoteExtentBudget(hid_t file);
 
 // Takes (and forgets) the read failure the driver recorded on this thread; false if there is none
 bool TakeLastReadFailure(RemoteReadFailure &failure);

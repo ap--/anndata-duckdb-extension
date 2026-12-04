@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <sstream>
 #include <iomanip>
@@ -29,6 +30,7 @@
 #include <openssl/sha.h>
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 // C++11 compatibility: make_unique not available until C++14
@@ -667,6 +669,7 @@ public:
 		}
 		error_buffer_[0] = '\0';
 		curl_easy_setopt(curl_, CURLOPT_ERRORBUFFER, error_buffer_);
+		CountSockets(curl_);
 	}
 
 	~HttpClient() {
@@ -839,8 +842,10 @@ public:
 		return true;
 	}
 
-	// Read bytes from the remote file
-	bool Read(void *buf, size_t offset, size_t size) {
+	// Read bytes from the remote file. A `metadata` read (HDF5's own structures, not raw data or global heaps) that
+	// misses the caches fetches METADATA_EXTENT bytes around it rather than whole blocks, unless it continues one
+	// that did: the structures are small and scattered, and a block for each fetches mostly unrelated bytes.
+	bool Read(void *buf, size_t offset, size_t size, bool metadata = false) {
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		if (size == 0) {
 			return true;
@@ -854,8 +859,21 @@ public:
 			return true;
 		}
 
-		// A read continuing a sequential stream fetches the stream's next window concurrently first
 		size_t block_size = cache_.GetBlockSize();
+		if (metadata && block_size > METADATA_EXTENT && size < METADATA_EXTENT && !ContinuesMetadata(offset)) {
+			uint64_t start = offset / METADATA_ALIGNMENT * METADATA_ALIGNMENT;
+			uint64_t end = std::min<uint64_t>(file_size_, std::max<uint64_t>(start + METADATA_EXTENT, offset + size));
+			std::vector<uint8_t> data(static_cast<size_t>(end - start));
+			if (!FetchRangeWithRetries(data.data(), static_cast<size_t>(start), data.size())) {
+				return false;
+			}
+			memcpy(buf, data.data() + (offset - start), size);
+			StoreExtent(start, std::move(data));
+			metadata_ends_[next_metadata_end_++ % metadata_ends_.size()] = end;
+			return true;
+		}
+
+		// A read continuing a sequential stream fetches the stream's next window concurrently first
 		size_t first_block = offset / block_size;
 		size_t readahead_blocks = NoteMiss(first_block, (offset + size - 1) / block_size);
 		if (readahead_blocks > 1) {
@@ -966,6 +984,11 @@ public:
 	// those ranges one by one.
 	static constexpr uint64_t EXTENT_GAP = uint64_t(64) * 1024;
 	static constexpr size_t EXTENT_CONCURRENCY = 16;
+	// Small requests in flight at most, however high the concurrency: as many connections stay open for reuse
+	static constexpr size_t MAX_SMALL_IN_FLIGHT = 128;
+	size_t SmallRangesInFlight() const {
+		return std::max(config_.concurrency, std::min(config_.concurrency * EXTENT_CONCURRENCY, MAX_SMALL_IN_FLIGHT));
+	}
 	void PrefetchExtents(std::vector<std::pair<uint64_t, uint64_t>> ranges) {
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		std::vector<std::pair<uint64_t, uint64_t>> needed;
@@ -998,10 +1021,9 @@ public:
 		if (!large.empty()) {
 			PrefetchRanges(large);
 		}
-		FetchConcurrently(
-		    small, config_.concurrency * EXTENT_CONCURRENCY, [&](size_t index, const std::vector<uint8_t> &data) {
-			    StoreExtent(small[index].first, std::vector<uint8_t>(data.data(), data.data() + small[index].second));
-		    });
+		FetchConcurrently(small, SmallRangesInFlight(), [&](size_t index, const std::vector<uint8_t> &data) {
+			StoreExtent(small[index].first, std::vector<uint8_t>(data.data(), data.data() + small[index].second));
+		});
 	}
 
 	// Tracks at least `streams` sequential read streams (at most 256): a scan reading many datasets in turn, such as
@@ -1031,6 +1053,7 @@ public:
 		stats.latency_seconds = latency_seconds_;
 		stats.throughput = throughput_;
 		stats.max_readahead = MaxReadaheadBlocks() * cache_.GetBlockSize();
+		stats.open_connections = static_cast<uint64_t>(std::max<int64_t>(0, open_sockets_));
 	}
 
 private:
@@ -1057,6 +1080,8 @@ private:
 			if (!multi_) {
 				return;
 			}
+			// Keeps as many connections for reuse as its widest burst has in flight, not all it ever opened
+			curl_multi_setopt(multi_, CURLMOPT_MAXCONNECTS, static_cast<long>(SmallRangesInFlight()));
 		}
 		FetchWith(multi_, requests, max_in_flight, arrived);
 	}
@@ -1064,14 +1089,21 @@ private:
 public:
 	// As FetchConcurrently, but without the client's lock during the transfers, on a multi handle of its own taken
 	// from a pool (so that its connections are reused by later calls): for reads outside HDF5's calls, so that the
-	// fetches of several threads overlap. The bytes bypass the caches.
+	// fetches of several threads overlap. The bytes bypass the caches. Up to max_in_flight requests are in flight
+	// (0: the configured concurrency); a wider burst than that runs on a multi handle closed after it, so that its
+	// connections don't stay open in the pool (curl built on select(), as macOS's, fails once a process has 1024).
 	template <class ARRIVED>
-	void FetchDirect(const std::vector<std::pair<uint64_t, uint64_t>> &requests, ARRIVED &&arrived) {
+	void FetchDirect(const std::vector<std::pair<uint64_t, uint64_t>> &requests, ARRIVED &&arrived,
+	                 size_t max_in_flight = 0) {
 		if (requests.empty()) {
 			return;
 		}
+		if (max_in_flight == 0) {
+			max_in_flight = config_.concurrency;
+		}
+		const bool pooled = max_in_flight <= config_.concurrency;
 		CURLM *multi = nullptr;
-		{
+		if (pooled) {
 			std::lock_guard<std::recursive_mutex> guard(mutex_);
 			if (!idle_multis_.empty()) {
 				multi = idle_multis_.back();
@@ -1083,14 +1115,71 @@ public:
 			if (!multi) {
 				return;
 			}
+			if (pooled) {
+				curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, static_cast<long>(config_.concurrency));
+			}
 		}
-		FetchWith(multi, requests, config_.concurrency, arrived);
+		FetchWith(multi, requests, max_in_flight, arrived);
+		if (!pooled) {
+			curl_multi_cleanup(multi);
+			return;
+		}
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		idle_multis_.push_back(multi);
 	}
 
 	size_t GetConcurrency() const {
 		return config_.concurrency;
+	}
+
+	// Bytes the extent cache holds before it evicts, least recently used first
+	size_t ExtentBudget() const {
+		return std::max<size_t>(size_t(4) * 1024 * 1024, config_.cache_size / 4);
+	}
+
+	// The sockets this client's connections hold open now: in use, and kept by its curl handles for reuse
+	int64_t OpenSockets() const {
+		return open_sockets_;
+	}
+
+	// Bytes of the file the block and extent caches hold
+	uint64_t CachedBytes() const {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		return cache_.GetCachedBytes() + extent_bytes_;
+	}
+
+	// Empties the block and extent caches, while nothing reads the file; later reads fetch what they need again.
+	// Returns the bytes freed.
+	uint64_t DropCaches() {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		auto bytes = cache_.GetCachedBytes() + extent_bytes_;
+		cache_.Clear();
+		extents_.clear();
+		extent_order_.clear();
+		extent_bytes_ = 0;
+		max_extent_size_ = 0;
+		return bytes;
+	}
+
+	// Closes the connections the client keeps for later requests (its multi handles', and its own handle's); the
+	// requests after open new ones. Only while nothing reads the file. Returns how many sockets were closed.
+	int64_t CloseIdleConnections() {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		auto before = open_sockets_.load();
+		for (auto multi : idle_multis_) {
+			curl_multi_cleanup(multi);
+		}
+		idle_multis_.clear();
+		if (multi_) {
+			curl_multi_cleanup(multi_);
+			multi_ = nullptr;
+		}
+		// A copy of the handle has its options but not its connection
+		if (CURL *fresh = curl_easy_duphandle(curl_)) {
+			curl_easy_cleanup(curl_);
+			curl_ = fresh;
+		}
+		return before - open_sockets_.load();
 	}
 
 private:
@@ -1130,6 +1219,7 @@ private:
 			curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, WriteCallback);
 			curl_easy_setopt(easy, CURLOPT_WRITEDATA, &transfer->data);
 			curl_easy_setopt(easy, CURLOPT_PRIVATE, transfer.get());
+			CountSockets(easy);
 			if (config_.s3_access_key[0] != '\0') {
 				transfer->headers =
 				    CreateS3AuthHeaders(url_, "bytes=" + std::to_string(offset) + "-" + std::to_string(last));
@@ -1209,10 +1299,6 @@ private:
 	uint64_t max_extent_size_ = 0;
 	std::atomic<uint64_t> extent_bytes_ {0};
 
-	size_t ExtentBudget() const {
-		return std::max<size_t>(size_t(4) * 1024 * 1024, config_.cache_size / 4);
-	}
-
 	void StoreExtent(uint64_t offset, std::vector<uint8_t> data) {
 		max_extent_size_ = std::max<uint64_t>(max_extent_size_, data.size());
 		auto existing = extents_.find(offset);
@@ -1277,6 +1363,24 @@ private:
 			}
 		}
 		return true;
+	}
+
+	// Metadata misses fetch extents of this size (see Read), aligned to METADATA_ALIGNMENT: an object header with
+	// its first continuation, a B-tree node and its neighbours, at the cost of a few milliseconds' transfer more than
+	// the structure itself
+	static constexpr uint64_t METADATA_EXTENT = uint64_t(64) * 1024;
+	static constexpr uint64_t METADATA_ALIGNMENT = 4096;
+	// Where the last few metadata extents ended: a miss right after one is a walk through consecutive structures,
+	// read as blocks with read-ahead like a data stream
+	std::array<uint64_t, 4> metadata_ends_ {};
+	size_t next_metadata_end_ = 0;
+	bool ContinuesMetadata(uint64_t offset) const {
+		for (auto end : metadata_ends_) {
+			if (end > 0 && offset >= end && offset < end + METADATA_EXTENT) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// Sequential read-ahead. HDF5 reads a large dataset (and the chunk index B-tree interleaved with it) as a
@@ -1351,6 +1455,32 @@ private:
 	}
 
 	std::chrono::steady_clock::time_point fail_fast_until_ {};
+
+	// Sockets opened and not closed yet, by all of this client's curl handles (OpenSockets)
+	std::atomic<int64_t> open_sockets_ {0};
+	static curl_socket_t OpenSocket(void *client, curlsocktype purpose, struct curl_sockaddr *address) {
+		(void)purpose;
+		curl_socket_t socket_fd = socket(address->family, address->socktype, address->protocol);
+		if (socket_fd != CURL_SOCKET_BAD) {
+			static_cast<HttpClient *>(client)->open_sockets_++;
+		}
+		return socket_fd;
+	}
+	static int CloseSocket(void *client, curl_socket_t socket_fd) {
+		static_cast<HttpClient *>(client)->open_sockets_--;
+#ifdef _WIN32
+		return closesocket(socket_fd);
+#else
+		return close(socket_fd);
+#endif
+	}
+	// Has the client count the sockets of `easy`'s connections (curl keeps the callbacks with each connection)
+	void CountSockets(CURL *easy) {
+		curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, OpenSocket);
+		curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, this);
+		curl_easy_setopt(easy, CURLOPT_CLOSESOCKETFUNCTION, CloseSocket);
+		curl_easy_setopt(easy, CURLOPT_CLOSESOCKETDATA, this);
+	}
 
 	// Link measurements from completed range requests, as moving averages: the time to the first byte, and the
 	// rate at which one connection then receives
@@ -1993,12 +2123,13 @@ static haddr_t H5FD_http_get_eof(const H5FD_t *_file, H5FD_mem_t type) {
 }
 
 static herr_t H5FD_http_read(H5FD_t *_file, H5FD_mem_t type, hid_t dxpl_id, haddr_t addr, size_t size, void *buf) {
-	(void)type;
 	(void)dxpl_id;
 
 	H5FD_http_t *file = reinterpret_cast<H5FD_http_t *>(_file);
 
-	if (!file->client->Read(buf, static_cast<size_t>(addr), size)) {
+	// HDF5 passes global heap reads (strings) as raw data; the rest of its structures are metadata
+	bool metadata = type != H5FD_MEM_DRAW && type != H5FD_MEM_DEFAULT;
+	if (!file->client->Read(buf, static_cast<size_t>(addr), size, metadata)) {
 		return -1;
 	}
 
@@ -2127,8 +2258,8 @@ HttpClient *GetRemoteClient(hid_t file) {
 }
 
 void FetchRemoteRanges(HttpClient &client, const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
-                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived) {
-	client.FetchDirect(ranges, arrived);
+                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived, size_t max_in_flight) {
+	client.FetchDirect(ranges, arrived, max_in_flight);
 }
 
 bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf) {
@@ -2140,6 +2271,27 @@ bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf
 
 size_t RemoteConcurrency(HttpClient &client) {
 	return client.GetConcurrency();
+}
+
+int64_t RemoteOpenConnections(HttpClient &client) {
+	return client.OpenSockets();
+}
+
+int64_t CloseRemoteIdleConnections(HttpClient &client) {
+	return client.CloseIdleConnections();
+}
+
+uint64_t RemoteCachedBytes(HttpClient &client) {
+	return client.CachedBytes();
+}
+
+uint64_t DropRemoteCaches(HttpClient &client) {
+	return client.DropCaches();
+}
+
+size_t RemoteExtentBudget(hid_t file) {
+	auto client = GetHttpClient(file);
+	return client ? client->ExtentBudget() : 0;
 }
 
 hid_t H5Fopen_remote(const std::string &path, const RemoteFileConfig &config) {

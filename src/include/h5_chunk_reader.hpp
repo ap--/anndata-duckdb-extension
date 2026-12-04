@@ -29,6 +29,12 @@ public:
 	//! failure
 	virtual void ReadRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
 	                        std::vector<std::vector<uint8_t>> &out) = 0;
+	//! As ReadRanges, for many small ranges (such as B-tree nodes), whose round trips are what costs: a remote file
+	//! keeps more requests in flight for them
+	virtual void ReadSmallRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+	                             std::vector<std::vector<uint8_t>> &out) {
+		ReadRanges(ranges, out);
+	}
 };
 
 //! A 1-D dataset of integers or floats that H5ReadArrays reads; or RAW, whose elements it copies as stored (such as
@@ -45,6 +51,10 @@ struct H5ArrayPlan {
 	//! Chunked storage: elements per chunk, and the stored chunks, sorted by offset (missing ones hold zeros)
 	idx_t chunk_elements = 0;
 	std::vector<H5Chunk> chunks;
+	//! When `chunks` lists only the chunks of some elements (a chunk index read for them alone): those element
+	//! ranges, sorted and not overlapping. A read must lie within one of them, since a chunk the list lacks
+	//! elsewhere would read as zeros. Empty: `chunks` lists every stored chunk.
+	std::vector<std::pair<idx_t, idx_t>> indexed;
 	//! The filter pipeline, in the order HDF5 applied it when writing
 	struct Filter {
 		H5Z_filter_t id;

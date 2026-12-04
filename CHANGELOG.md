@@ -48,6 +48,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **A remote obs/var scan prefetches string heaps only as far as the extent cache holds them.** It prefetched
+  the heap collections of every row whose chunks it prefetched, which for a large string column was many times the
+  cache: they evicted one another, and HDF5 fetched each again as a 1 MiB block. Now the collections of the first
+  rows go first, up to half the cache, and later units prefetch the rest. The first 1,000 obs names of CELLxGENE's
+  "Immune aging project - all cells" from Europe: 136 MB in 505 requests, 82 s → 14 MB, 12.5 s.
+- **`anndata_info` fetches a remote file's layout in a few concurrent rounds.** It walked obs, var, X, obsm, varm,
+  layers, obsp, varp, raw and everything nested in uns one HDF5 structure per round trip. It now prefetches the
+  object headers, group B-trees, heaps and string attributes a level of the group tree at a time (four levels,
+  at most 2048 objects) first. CELLxGENE's "Immune aging project - all cells" from Europe: 104 s → 37 s, 28 of
+  HDF5's reads missing the caches instead of 286.
+- **A miss of HDF5's metadata fetches 64 KiB, not a 1 MiB block.** The HTTP driver now tells HDF5's structures
+  (object headers, B-tree nodes, local heaps, the superblock) from raw data and string heaps, and fetches a small
+  extent around a structure that misses its caches; consecutive structures still read as blocks with read-ahead.
+  `anndata_info` of CELLxGENE's 12.7 GB "Immune aging project - all cells": 507 MB in 485 requests → 44 MB in
+  302 (16 MB of that the prefetch on open), 312 s → 104 s from Europe.
+- **`anndata_scan_x_long` reads only the selected rows' `indptr` entries, past HDF5.** It read every entry from
+  the first selected row to the last through HDF5, which for a remote file walks the chunk index a node per round
+  trip: 4.1M entries for 4,857 scattered cells of MSSM_Cohort. Listed rows now read runs of rows at most one
+  apart, with only their part of the chunk index; row ranges and CSC matrices read their span past HDF5 too.
+  `SET anndata_chunk_reader = false` reads indptr through HDF5 as before. Those 4,857 cells, a fresh query from
+  Europe: 81 s, 21K requests.
+- **A remote CSR matrix's plan reads only the chunk-index branches of the selected cells.** `anndata_scan_x_long`
+  reads `indptr` first, then only the B-tree nodes that hold the chunks of the selected rows' elements, adding to
+  them as later queries select other cells; a file without selected rows isn't planned at all.
+  `anndata_remote_stats()` reports the index kept with each file as `chunk_index_bytes`. MSSM_Cohort, one cell, a
+  fresh query from Europe: 141 s → 17 s (32 requests, 11.8 KB of index rather than all ~50,000 nodes).
+- **A remote matrix's chunk index is read once per open file, not once per query.** The B-tree nodes a plan of
+  `anndata_scan_x_long` reads stay with the open file (at most 512 MB of nodes across files), so the next query
+  of the same matrix, such as the next batch of cells, plans without requests: MSSM_Cohort's second query from
+  Europe 130 s → 0.7 s.
 - **`anndata_scan_x_long` reads X's data and indices past HDF5, so threads read in parallel.** HDF5 makes one call
   at a time per process, and the network waits and the decompression happened inside it: more threads were not
   faster, more processes were.
@@ -133,6 +163,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **Only a few files stayed open between queries, so multi-file reads opened each file again and again.** The
+  file cache kept 8 files, and added a file again on every open instead of moving it to the front, so a query that
+  opened a file for its bind and its scan took two places: other files were closed and opened again, a HEAD
+  request and a 16 MB prefetch each time. Each file is now listed once, and `anndata_max_open_files` (64; 8 in
+  WASM) are kept open. `anndata_http_idle_cache_size` (512 MiB) bounds the block and extent caches of the open
+  files no query reads, emptying the least recently read ones' first. `anndata_info` of 12 CELLxGENE files, their
+  obs, then `anndata_info` again, from Europe: 58 opens (HEAD requests) and 307 s → 12 opens and 68 s.
+- **Open remote files kept every connection they had opened.** Each file's curl handles kept their connections
+  for reuse with no bound once their transfers were done: up to 512 after an extent prefetch at
+  `anndata_http_concurrency = 32`, ~100 after a scan with 4 threads, until the file closed. With eight files
+  cached that is hundreds of sockets per process, and on macOS, whose curl waits with `select()`, transfers fail
+  past 1024 descriptors.
+  - A file's extent prefetches keep at most 128 requests in flight, and its multi handles keep at most as many
+    connections as they have requests in flight.
+  - When a query ends, the connections of the files no query reads close, least recently read first, while the
+    process holds more than `anndata_http_idle_connections` (256; 0 closes them all).
+  - `anndata_remote_stats()` reports each file's `open_connections`.
+- **Planning a remote matrix with more chunk-index nodes than the extent cache holds took hours.**
+  `anndata_scan_x_long` read a matrix's chunk indexes a B-tree level at a time into the HTTP driver's extent cache
+  (16 MB by default, ~4,000 node reads), so a larger level evicted its own nodes before they were parsed, and each
+  was fetched again as a 1 MiB block, one round trip at a time. CELLxGENE's MSSM_Cohort (36 GB, 2.8M chunks in
+  ~50,000 B-tree leaves) took about an hour per query in the bucket's neighbouring AWS region.
+  - The nodes are now read into buffers of their own, 8,192 at a time with 128 requests in flight: the same plan
+    takes ~2 minutes from Europe. obs/var frames, whose B-trees HDF5 walks again itself, keep reading theirs
+    through the extent cache.
+  - A burst of requests wider than the file's concurrency runs on a curl multi handle that is closed after it,
+    and what it didn't bring back is fetched again at the file's concurrency before one range at a time. The
+    connections it left open in the pool made a second such burst fail on macOS, whose curl waits with
+    `select()` and gives up at 1024 file descriptors.
 - **A failed range request ended the query, and its cause was lost.** The HTTP driver made each request once,
   so one S3 `503 SlowDown`, timeout or dropped connection in an hours-long scan failed it with
   `HDF5 error in H5Dread(...)`, or, for most reads, with no check at all.

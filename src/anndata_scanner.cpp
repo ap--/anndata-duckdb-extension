@@ -2403,10 +2403,19 @@ void AnndataScanner::VarpScan(ClientContext &context, TableFunctionInput &data, 
 
 // Table function for info
 
+// The levels below the root, and the objects, that anndata_info prefetches of a remote file: down to the members
+// of raw/var and the entries nested in uns; a few thousand 4 KiB headers, within the HTTP driver's extent cache
+static constexpr idx_t INFO_PREFETCH_LEVELS = 4;
+static constexpr idx_t INFO_PREFETCH_OBJECTS = 2048;
+
 // Collect the (property, value) rows describing one AnnData file
 static vector<pair<string, string>> CollectInfoRows(H5ReaderMultithreaded &reader, const string &file_path,
                                                     const AnndataBindData &bind_data) {
 	vector<pair<string, string>> info_rows;
+
+	// A remote file's groups (obs, var, X, obsm, layers, uns, raw, ...) and what is in them, down to uns's nested
+	// entries, in a few rounds of requests rather than a round trip per structure
+	reader.PrefetchGroupTree("/", INFO_PREFETCH_LEVELS, INFO_PREFETCH_OBJECTS);
 
 	bool has_obs = reader.HasObs();
 	bool has_var = reader.HasVar();
@@ -3102,11 +3111,12 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		DocumentedTableFunction docs({"anndata", "introspection"});
 		auto stats_func = GetAnndataRemoteStatsFunction();
 		docs.Add(stats_func, {},
-		         "List the remote .h5ad files open now (the last 8 used stay open) with their read counters since "
+		         "List the remote .h5ad files open now (anndata_max_open_files of them stay open) with their read "
+		         "counters since "
 		         "they were opened: reads HDF5 made and how many the block cache served alone, range requests, bytes "
-		         "fetched, retries, failed reads, the measured latency and per-connection throughput, and the "
-		         "read-ahead window cap. Use it to see why a remote scan is slow; CALL enable_logging('HTTP') logs "
-		         "each request.",
+		         "fetched, retries, failed reads, the measured latency and per-connection throughput, the "
+		         "read-ahead window cap, and the bytes of chunk index kept for later queries' plans. Use it to see "
+		         "why a remote scan is slow; CALL enable_logging('HTTP') logs each request.",
 		         "SELECT url, requests, bytes_fetched, cache_hit_reads, reads FROM anndata_remote_stats();");
 		docs.Register(loader);
 	}

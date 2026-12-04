@@ -69,8 +69,8 @@ static void StashError(const std::string &msg) {
 class VfdBlockCache {
 public:
 	static constexpr idx_t BLOCK_SIZE = 1ULL << 20; // 1 MiB
-	// 32 MiB cap per open file: H5FileCache's LRU keeps up to 8 files open,
-	// so the worst-case aggregate is 8 x 32 = 256 MiB inside a wasm32 worker
+	// 32 MiB cap per open file: H5FileCache keeps up to 8 files open in WASM
+	// (anndata_max_open_files), so the worst-case aggregate is 8 x 32 = 256 MiB inside a wasm32 worker
 	// with a ~2-4 GB ceiling shared with duckdb's own buffers. (Metadata
 	// working sets measure ~12 MiB; raw-data scans bypass this cache below.)
 	static constexpr size_t MAX_BLOCKS = 32;
