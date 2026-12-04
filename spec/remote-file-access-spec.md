@@ -167,6 +167,14 @@ To minimize HTTP round-trips:
    - Cache recent blocks (e.g., 1MB blocks)
    - Evict least-recently-used when cache full
 
+4. **Metadata misses fetch small extents.** `H5FD_http_read()` gets HDF5's memory type. A read of HDF5's own
+   structures (superblock, B-tree nodes, local heaps, object headers: every type but raw data, which global heaps
+   are passed as) that misses both caches fetches 64 KiB around it, from 4 KiB below, into the extent cache, not
+   whole blocks: the structures are small and scattered through large files, and a 1 MiB block each fetched mostly
+   unrelated bytes. A miss within 64 KiB after one of the last four such extents is a walk through consecutive
+   structures, and takes the block path with read-ahead. `anndata_info` of a 12.7 GB CELLxGENE file fetched
+   507 MB in 485 requests, now 44 MB (16 MB of it the prefetch on open) in 302.
+
 ### Configuration
 
 The implemented settings (sizes in bytes) are listed under [Read-Ahead](#read-ahead):

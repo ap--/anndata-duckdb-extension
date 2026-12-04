@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <sstream>
 #include <iomanip>
@@ -839,8 +840,10 @@ public:
 		return true;
 	}
 
-	// Read bytes from the remote file
-	bool Read(void *buf, size_t offset, size_t size) {
+	// Read bytes from the remote file. A `metadata` read (HDF5's own structures, not raw data or global heaps) that
+	// misses the caches fetches METADATA_EXTENT bytes around it rather than whole blocks, unless it continues one
+	// that did: the structures are small and scattered, and a block for each fetches mostly unrelated bytes.
+	bool Read(void *buf, size_t offset, size_t size, bool metadata = false) {
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		if (size == 0) {
 			return true;
@@ -854,8 +857,21 @@ public:
 			return true;
 		}
 
-		// A read continuing a sequential stream fetches the stream's next window concurrently first
 		size_t block_size = cache_.GetBlockSize();
+		if (metadata && block_size > METADATA_EXTENT && size < METADATA_EXTENT && !ContinuesMetadata(offset)) {
+			uint64_t start = offset / METADATA_ALIGNMENT * METADATA_ALIGNMENT;
+			uint64_t end = std::min<uint64_t>(file_size_, std::max<uint64_t>(start + METADATA_EXTENT, offset + size));
+			std::vector<uint8_t> data(static_cast<size_t>(end - start));
+			if (!FetchRangeWithRetries(data.data(), static_cast<size_t>(start), data.size())) {
+				return false;
+			}
+			memcpy(buf, data.data() + (offset - start), size);
+			StoreExtent(start, std::move(data));
+			metadata_ends_[next_metadata_end_++ % metadata_ends_.size()] = end;
+			return true;
+		}
+
+		// A read continuing a sequential stream fetches the stream's next window concurrently first
 		size_t first_block = offset / block_size;
 		size_t readahead_blocks = NoteMiss(first_block, (offset + size - 1) / block_size);
 		if (readahead_blocks > 1) {
@@ -1288,6 +1304,24 @@ private:
 			}
 		}
 		return true;
+	}
+
+	// Metadata misses fetch extents of this size (see Read), aligned to METADATA_ALIGNMENT: an object header with
+	// its first continuation, a B-tree node and its neighbours, at the cost of a few milliseconds' transfer more than
+	// the structure itself
+	static constexpr uint64_t METADATA_EXTENT = uint64_t(64) * 1024;
+	static constexpr uint64_t METADATA_ALIGNMENT = 4096;
+	// Where the last few metadata extents ended: a miss right after one is a walk through consecutive structures,
+	// read as blocks with read-ahead like a data stream
+	std::array<uint64_t, 4> metadata_ends_ {};
+	size_t next_metadata_end_ = 0;
+	bool ContinuesMetadata(uint64_t offset) const {
+		for (auto end : metadata_ends_) {
+			if (end > 0 && offset >= end && offset < end + METADATA_EXTENT) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// Sequential read-ahead. HDF5 reads a large dataset (and the chunk index B-tree interleaved with it) as a
@@ -2004,12 +2038,13 @@ static haddr_t H5FD_http_get_eof(const H5FD_t *_file, H5FD_mem_t type) {
 }
 
 static herr_t H5FD_http_read(H5FD_t *_file, H5FD_mem_t type, hid_t dxpl_id, haddr_t addr, size_t size, void *buf) {
-	(void)type;
 	(void)dxpl_id;
 
 	H5FD_http_t *file = reinterpret_cast<H5FD_http_t *>(_file);
 
-	if (!file->client->Read(buf, static_cast<size_t>(addr), size)) {
+	// HDF5 passes global heap reads (strings) as raw data; the rest of its structures are metadata
+	bool metadata = type != H5FD_MEM_DRAW && type != H5FD_MEM_DEFAULT;
+	if (!file->client->Read(buf, static_cast<size_t>(addr), size, metadata)) {
 		return -1;
 	}
 

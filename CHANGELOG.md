@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **A miss of HDF5's metadata fetches 64 KiB, not a 1 MiB block.** The HTTP driver now tells HDF5's structures
+  (object headers, B-tree nodes, local heaps, the superblock) from raw data and string heaps, and fetches a small
+  extent around a structure that misses its caches; consecutive structures still read as blocks with read-ahead.
+  `anndata_info` of CELLxGENE's 12.7 GB "Immune aging project - all cells": 507 MB in 485 requests → 44 MB in
+  302 (16 MB of that the prefetch on open), 312 s → 104 s from Europe.
 - **`anndata_scan_x_long` reads only the selected rows' `indptr` entries, past HDF5.** It read every entry from
   the first selected row to the last through HDF5, which for a remote file walks the chunk index a node per round
   trip: 4.1M entries for 4,857 scattered cells of MSSM_Cohort. Listed rows now read runs of rows at most one

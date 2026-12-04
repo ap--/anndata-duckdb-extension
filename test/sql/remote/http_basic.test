@@ -788,3 +788,41 @@ endloop
 
 statement ok
 RESET threads;
+
+# =============================================================================
+# Test 29: A miss of HDF5's metadata (here its first read, the superblock, without a prefetch on open) fetches a
+# 64 KiB extent around it, not a 1 MiB block (all of this 0.9 MB file)
+# =============================================================================
+
+statement ok
+SET anndata_http_prefetch_on_open = 0;
+
+statement ok
+CALL enable_logging('HTTP', storage = 'memory');
+
+query I
+SELECT count(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad');
+----
+3000
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT TRY_CAST(regexp_extract(message, 'bytes=(\d+)-(\d+)', 2) AS BIGINT) + 1 <= 65536
+FROM duckdb_logs
+WHERE type = 'HTTP' AND message LIKE '%test_large_sparse.h5ad%' AND message LIKE '%GET%'
+ORDER BY timestamp
+LIMIT 1;
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_obs('test/data/test_large_sparse.h5ad'))
+FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad') o
+JOIN anndata_scan_obs('test/data/test_large_sparse.h5ad') l USING (obs_idx);
+----
+true
+
+statement ok
+RESET anndata_http_prefetch_on_open;
