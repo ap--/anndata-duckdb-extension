@@ -133,6 +133,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **Planning a remote matrix with more chunk-index nodes than the extent cache holds took hours.**
+  `anndata_scan_x_long` read a matrix's chunk indexes a B-tree level at a time into the HTTP driver's extent cache
+  (16 MB by default, ~4,000 node reads), so a larger level evicted its own nodes before they were parsed, and each
+  was fetched again as a 1 MiB block, one round trip at a time. CELLxGENE's MSSM_Cohort (36 GB, 2.8M chunks in
+  ~50,000 B-tree leaves) took about an hour per query in the bucket's neighbouring AWS region.
+  - The nodes are now read into buffers of their own, 8,192 at a time with 128 requests in flight: the same plan
+    takes ~2 minutes from Europe. obs/var frames, whose B-trees HDF5 walks again itself, keep reading theirs
+    through the extent cache.
+  - A burst of requests wider than the file's concurrency runs on a curl multi handle that is closed after it,
+    and what it didn't bring back is fetched again at the file's concurrency before one range at a time. The
+    connections it left open in the pool made a second such burst fail on macOS, whose curl waits with
+    `select()` and gives up at 1024 file descriptors.
 - **A failed range request ended the query, and its cause was lost.** The HTTP driver made each request once,
   so one S3 `503 SlowDown`, timeout or dropped connection in an hours-long scan failed it with
   `HDF5 error in H5Dread(...)`, or, for most reads, with no check at all.

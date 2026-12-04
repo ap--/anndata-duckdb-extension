@@ -1,4 +1,5 @@
 #include "include/h5_format.hpp"
+#include "include/h5_chunk_reader.hpp"
 #include "include/h5_handles.hpp"
 
 #include <algorithm>
@@ -87,6 +88,10 @@ H5RawReader::H5RawReader(hid_t file_p) : file(file_p) {
 			valid = false;
 		}
 		H5Pclose(fcpl);
+	}
+	hsize_t size = 0;
+	if (valid && H5Fget_filesize(file, &size) >= 0) {
+		file_size = size;
 	}
 }
 
@@ -398,13 +403,14 @@ bool H5ReadLayout(const std::vector<H5HeaderMessage> &messages, uint8_t sizeof_a
 }
 
 std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
-                                     std::vector<std::vector<H5Chunk>> &chunks) {
+                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source) {
 	std::vector<bool> ok(layouts.size(), false);
 	chunks.assign(layouts.size(), {});
 	if (!reader.Valid()) {
 		return ok;
 	}
 	const uint8_t sizeof_addr = reader.SizeofAddr();
+	const uint64_t file_size = reader.FileSize();
 	struct Node {
 		uint64_t address;
 		size_t dataset;
@@ -418,61 +424,113 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 	}
 	// Room for a node of the default 64 entries (K = 32) of a 1-D dataset; larger nodes are read again in full
 	constexpr uint64_t NODE_PREFETCH = 4096;
-	for (size_t depth = 0; !level.empty() && depth < 32; depth++) {
-		std::vector<std::pair<uint64_t, uint64_t>> ranges;
-		ranges.reserve(level.size());
-		for (auto &node : level) {
-			ranges.emplace_back(node.address, NODE_PREFETCH);
+	// Nodes read at once: from `source`, a bound on the memory their bytes take; through the reader, what the
+	// extent cache holds at its smallest, so that a batch is parsed before its nodes are evicted
+	const size_t batch_size = source ? 8192 : 1024;
+
+	// Reads the nodes' (address, size) ranges into buffers; a buffer left empty fails its node
+	auto read_nodes = [&](const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+	                      std::vector<std::vector<uint8_t>> &buffers) {
+		if (source) {
+			source->ReadSmallRanges(ranges, buffers);
+			return;
 		}
 		reader.Prefetch(ranges);
+		buffers.assign(ranges.size(), {});
+		for (size_t i = 0; i < ranges.size(); i++) {
+			if (!reader.Read(ranges[i].first, ranges[i].second, buffers[i])) {
+				buffers[i].clear();
+			}
+		}
+	};
+	// Parses a node read into `buffer`: its children go to next_level, a leaf's chunks to its dataset's. Returns the
+	// bytes the node takes if `buffer` holds less of it (nothing parsed), else 0.
+	auto parse_node = [&](const Node &node, const std::vector<uint8_t> &buffer, std::vector<Node> &next_level) {
+		// "TREE", type 1 (raw data chunks), level, entries used, siblings, then key/child pairs and a last key.
+		// A key: chunk size (4), filter mask (4), then the chunk's offset in each dimension (8 bytes each).
+		const size_t dimensionality = layouts[node.dataset].chunk_dims.size();
+		const size_t key_size = 8 + 8 * dimensionality;
+		Cursor cursor(buffer);
+		if (!cursor.Signature("TREE") || cursor.Uint(1) != 1) {
+			ok[node.dataset] = false;
+			return uint64_t(0);
+		}
+		auto node_level = cursor.Uint(1);
+		auto entries = cursor.Uint(2);
+		cursor.Skip(size_t(2) * sizeof_addr);
+		uint64_t needed = cursor.pos + entries * (key_size + sizeof_addr) + key_size;
+		if (needed > buffer.size()) {
+			return needed;
+		}
+		for (uint64_t i = 0; i < entries && cursor.ok; i++) {
+			H5Chunk chunk;
+			chunk.size = static_cast<uint32_t>(cursor.Uint(4));
+			chunk.filter_mask = static_cast<uint32_t>(cursor.Uint(4));
+			for (size_t dim = 0; dim < dimensionality; dim++) {
+				chunk.offset.push_back(cursor.Uint(8));
+			}
+			chunk.offset.pop_back(); // the element-size dimension, always 0
+			chunk.address = cursor.Uint(sizeof_addr);
+			if (!cursor.ok || !IsDefined(chunk.address, sizeof_addr)) {
+				break;
+			}
+			if (node_level > 0) {
+				next_level.push_back({chunk.address, node.dataset});
+			} else {
+				chunks[node.dataset].push_back(std::move(chunk));
+			}
+		}
+		if (!cursor.ok) {
+			ok[node.dataset] = false;
+		}
+		return uint64_t(0);
+	};
+
+	for (size_t depth = 0; !level.empty() && depth < 32; depth++) {
 		std::vector<Node> next_level;
-		for (auto &node : level) {
-			if (!ok[node.dataset]) {
-				continue;
-			}
-			// "TREE", type 1 (raw data chunks), level, entries used, siblings, then key/child pairs and a last key.
-			// A key: chunk size (4), filter mask (4), then the chunk's offset in each dimension (8 bytes each).
-			const size_t dimensionality = layouts[node.dataset].chunk_dims.size();
-			const size_t key_size = 8 + 8 * dimensionality;
-			std::vector<uint8_t> buffer;
-			bool read = reader.Read(node.address, NODE_PREFETCH, buffer);
-			Cursor cursor(buffer);
-			if (!read || !cursor.Signature("TREE") || cursor.Uint(1) != 1) {
-				ok[node.dataset] = false;
-				continue;
-			}
-			auto node_level = cursor.Uint(1);
-			auto entries = cursor.Uint(2);
-			cursor.Skip(size_t(2) * sizeof_addr);
-			uint64_t needed = cursor.pos + entries * (key_size + sizeof_addr) + key_size;
-			if (needed > buffer.size()) {
-				size_t pos = cursor.pos;
-				if (!reader.Read(node.address, needed, buffer) || buffer.size() < needed) {
+		for (size_t begin = 0; begin < level.size(); begin += batch_size) {
+			std::vector<Node> nodes;
+			std::vector<std::pair<uint64_t, uint64_t>> ranges;
+			for (size_t i = begin; i < level.size() && i < begin + batch_size; i++) {
+				auto &node = level[i];
+				if (!ok[node.dataset]) {
+					continue;
+				}
+				if (node.address >= file_size) {
 					ok[node.dataset] = false;
 					continue;
 				}
-				cursor = Cursor(buffer, pos);
+				nodes.push_back(node);
+				ranges.emplace_back(node.address, std::min(NODE_PREFETCH, file_size - node.address));
 			}
-			for (uint64_t i = 0; i < entries && cursor.ok; i++) {
-				H5Chunk chunk;
-				chunk.size = static_cast<uint32_t>(cursor.Uint(4));
-				chunk.filter_mask = static_cast<uint32_t>(cursor.Uint(4));
-				for (size_t dim = 0; dim < dimensionality; dim++) {
-					chunk.offset.push_back(cursor.Uint(8));
+			std::vector<std::vector<uint8_t>> buffers;
+			read_nodes(ranges, buffers);
+			// Nodes larger than their first read, read again in full
+			std::vector<Node> larger;
+			std::vector<std::pair<uint64_t, uint64_t>> larger_ranges;
+			for (size_t k = 0; k < nodes.size(); k++) {
+				if (!ok[nodes[k].dataset]) {
+					continue;
 				}
-				chunk.offset.pop_back(); // the element-size dimension, always 0
-				chunk.address = cursor.Uint(sizeof_addr);
-				if (!cursor.ok || !IsDefined(chunk.address, sizeof_addr)) {
-					break;
+				auto needed = parse_node(nodes[k], buffers[k], next_level);
+				if (needed == 0) {
+					continue;
 				}
-				if (node_level > 0) {
-					next_level.push_back({chunk.address, node.dataset});
-				} else {
-					chunks[node.dataset].push_back(std::move(chunk));
+				if (needed > file_size - nodes[k].address) {
+					ok[nodes[k].dataset] = false;
+					continue;
 				}
+				larger.push_back(nodes[k]);
+				larger_ranges.emplace_back(nodes[k].address, needed);
 			}
-			if (!cursor.ok) {
-				ok[node.dataset] = false;
+			if (larger.empty()) {
+				continue;
+			}
+			read_nodes(larger_ranges, buffers);
+			for (size_t k = 0; k < larger.size(); k++) {
+				if (ok[larger[k].dataset] && parse_node(larger[k], buffers[k], next_level) > 0) {
+					ok[larger[k].dataset] = false;
+				}
 			}
 		}
 		level = std::move(next_level);

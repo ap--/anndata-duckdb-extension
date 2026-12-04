@@ -60,9 +60,25 @@ public:
 	static constexpr uint64_t MERGE_GAP = uint64_t(64) * 1024;
 	// Requests are split into pieces of at least this size, so that the request concurrency is used
 	static constexpr uint64_t MIN_PIECE = uint64_t(256) * 1024;
+	// Requests in flight for many small ranges, if the file's concurrency is less: their round trips are what costs.
+	// Bounded so that a burst's sockets, and the DNS lookups of its new connections, stay well below the 1024 file
+	// descriptors that curl built on select() (as macOS's) can wait on.
+	static constexpr uint64_t SMALL_RANGE_IN_FLIGHT = 128;
 
 	void ReadRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
 	                std::vector<std::vector<uint8_t>> &out) override {
+		Read(ranges, out, 0);
+	}
+
+	void ReadSmallRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+	                     std::vector<std::vector<uint8_t>> &out) override {
+		Read(ranges, out, MaxValue<uint64_t>(SMALL_RANGE_IN_FLIGHT, RemoteConcurrency(client)));
+	}
+
+private:
+	//! Reads the ranges with up to max_in_flight requests in flight (0: the file's concurrency)
+	void Read(const std::vector<std::pair<uint64_t, uint64_t>> &ranges, std::vector<std::vector<uint8_t>> &out,
+	          uint64_t max_in_flight) {
 		out.assign(ranges.size(), {});
 		std::vector<std::pair<uint64_t, uint64_t>> sorted;
 		for (auto &range : ranges) {
@@ -93,10 +109,32 @@ public:
 		}
 		std::vector<std::vector<uint8_t>> data(requests.size());
 		std::vector<bool> arrived(requests.size(), false);
-		FetchRemoteRanges(client, requests, [&](size_t index, const std::vector<uint8_t> &bytes) {
-			data[index].assign(bytes.begin(), bytes.begin() + static_cast<int64_t>(requests[index].second));
-			arrived[index] = true;
-		});
+		FetchRemoteRanges(
+		    client, requests,
+		    [&](size_t index, const std::vector<uint8_t> &bytes) {
+			    data[index].assign(bytes.begin(), bytes.begin() + static_cast<int64_t>(requests[index].second));
+			    arrived[index] = true;
+		    },
+		    static_cast<size_t>(max_in_flight));
+		// What a wider burst did not bring back, again with the file's concurrency, before one at a time
+		std::vector<size_t> missing;
+		for (idx_t i = 0; i < requests.size(); i++) {
+			if (!arrived[i]) {
+				missing.push_back(i);
+			}
+		}
+		if (!missing.empty() && max_in_flight > concurrency) {
+			std::vector<std::pair<uint64_t, uint64_t>> again;
+			again.reserve(missing.size());
+			for (auto i : missing) {
+				again.push_back(requests[i]);
+			}
+			FetchRemoteRanges(client, again, [&](size_t index, const std::vector<uint8_t> &bytes) {
+				auto i = missing[index];
+				data[i].assign(bytes.begin(), bytes.begin() + static_cast<int64_t>(requests[i].second));
+				arrived[i] = true;
+			});
+		}
 		// What the concurrent fetch did not bring back, read with retries
 		for (idx_t i = 0; i < requests.size(); i++) {
 			if (arrived[i]) {
@@ -132,7 +170,6 @@ public:
 		}
 	}
 
-private:
 	HttpClient &client;
 };
 #endif

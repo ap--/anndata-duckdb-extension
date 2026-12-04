@@ -185,8 +185,10 @@ HttpClient *GetRemoteClient(hid_t file);
 
 // Fetches the (offset, size) ranges of the client's file concurrently, without HDF5's lock and past the driver's
 // caches, and calls arrived(index, data) for each that came back whole. The others are left to ReadRemoteRange.
+// Keeps up to max_in_flight requests in flight (0: the client's concurrency).
 void FetchRemoteRanges(HttpClient &client, const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
-                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived);
+                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived,
+                       size_t max_in_flight = 0);
 
 // Reads bytes through the client's caches, with retries, from any thread; false on failure (TakeLastReadFailure)
 bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf);

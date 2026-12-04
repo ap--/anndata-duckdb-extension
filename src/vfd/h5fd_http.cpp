@@ -1064,14 +1064,21 @@ private:
 public:
 	// As FetchConcurrently, but without the client's lock during the transfers, on a multi handle of its own taken
 	// from a pool (so that its connections are reused by later calls): for reads outside HDF5's calls, so that the
-	// fetches of several threads overlap. The bytes bypass the caches.
+	// fetches of several threads overlap. The bytes bypass the caches. Up to max_in_flight requests are in flight
+	// (0: the configured concurrency); a wider burst than that runs on a multi handle closed after it, so that its
+	// connections don't stay open in the pool (curl built on select(), as macOS's, fails once a process has 1024).
 	template <class ARRIVED>
-	void FetchDirect(const std::vector<std::pair<uint64_t, uint64_t>> &requests, ARRIVED &&arrived) {
+	void FetchDirect(const std::vector<std::pair<uint64_t, uint64_t>> &requests, ARRIVED &&arrived,
+	                 size_t max_in_flight = 0) {
 		if (requests.empty()) {
 			return;
 		}
+		if (max_in_flight == 0) {
+			max_in_flight = config_.concurrency;
+		}
+		const bool pooled = max_in_flight <= config_.concurrency;
 		CURLM *multi = nullptr;
-		{
+		if (pooled) {
 			std::lock_guard<std::recursive_mutex> guard(mutex_);
 			if (!idle_multis_.empty()) {
 				multi = idle_multis_.back();
@@ -1084,7 +1091,11 @@ public:
 				return;
 			}
 		}
-		FetchWith(multi, requests, config_.concurrency, arrived);
+		FetchWith(multi, requests, max_in_flight, arrived);
+		if (!pooled) {
+			curl_multi_cleanup(multi);
+			return;
+		}
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		idle_multis_.push_back(multi);
 	}
@@ -2127,8 +2138,8 @@ HttpClient *GetRemoteClient(hid_t file) {
 }
 
 void FetchRemoteRanges(HttpClient &client, const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
-                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived) {
-	client.FetchDirect(ranges, arrived);
+                       const std::function<void(size_t, const std::vector<uint8_t> &)> &arrived, size_t max_in_flight) {
+	client.FetchDirect(ranges, arrived, max_in_flight);
 }
 
 bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf) {

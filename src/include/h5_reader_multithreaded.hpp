@@ -357,12 +357,15 @@ private:
 	std::shared_ptr<H5RawSource> raw_source;
 	bool raw_source_made = false;
 	H5RawSource *RawSource();
-	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time (the nodes stay in the
-	// HTTP driver's extent cache); found is false where they could not be read so (contiguous storage, or another
-	// index). With `layouts`, also each dataset's layout message (Kind::UNSUPPORTED if unread). With HDF5's lock held.
+	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time; found is false where they
+	// could not be read so (contiguous storage, or another index). With `layouts`, also each dataset's layout message
+	// (Kind::UNSUPPORTED if unread). Without `source`, the nodes stay in the HTTP driver's extent cache, for HDF5's
+	// own reads of the datasets; with it, they are read from it and not cached (see H5ReadChunkIndexes). With
+	// HDF5's lock held.
 	std::vector<std::vector<H5Chunk>> ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
 	                                                         std::vector<bool> &found,
-	                                                         std::vector<H5DatasetLayout> *layouts = nullptr);
+	                                                         std::vector<H5DatasetLayout> *layouts = nullptr,
+	                                                         H5RawSource *source = nullptr);
 	// Remote files, before reading the categories of the categorical columns among `groups`: fetches the global
 	// heap collections that hold them, all at once. Their heap IDs are read and decoded past HDF5 first (through
 	// the extent cache, so that HDF5 then finds the chunk index and the chunks there too). With HDF5's lock held.

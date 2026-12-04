@@ -29,6 +29,12 @@ public:
 	//! failure
 	virtual void ReadRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
 	                        std::vector<std::vector<uint8_t>> &out) = 0;
+	//! As ReadRanges, for many small ranges (such as B-tree nodes), whose round trips are what costs: a remote file
+	//! keeps more requests in flight for them
+	virtual void ReadSmallRanges(const std::vector<std::pair<uint64_t, uint64_t>> &ranges,
+	                             std::vector<std::vector<uint8_t>> &out) {
+		ReadRanges(ranges, out);
+	}
 };
 
 //! A 1-D dataset of integers or floats that H5ReadArrays reads; or RAW, whose elements it copies as stored (such as

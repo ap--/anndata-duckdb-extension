@@ -17,6 +17,8 @@
 
 namespace duckdb {
 
+class H5RawSource;
+
 //! Raw bytes of an open HDF5 file, read past HDF5: through the HTTP driver's caches for a remote file (concurrent
 //! prefetch, then reads from memory). Other drivers are not supported (Valid() is false). Use with HDF5's lock held.
 class H5RawReader {
@@ -32,6 +34,9 @@ public:
 	uint8_t SizeofSize() const {
 		return sizeof_size;
 	}
+	uint64_t FileSize() const {
+		return file_size;
+	}
 
 	//! Fetches the (offset, size) ranges concurrently into the cache
 	void Prefetch(const std::vector<std::pair<uint64_t, uint64_t>> &ranges);
@@ -43,6 +48,7 @@ private:
 	bool valid = false;
 	uint8_t sizeof_addr = 8;
 	uint8_t sizeof_size = 8;
+	uint64_t file_size = 0;
 };
 
 //! The address of the object header of the object at `path`, or HADDR_UNDEF
@@ -104,8 +110,12 @@ struct H5Chunk {
 
 //! The chunk indexes (v1 B-trees) of several chunked datasets, read a level at a time, each level's nodes
 //! concurrently. Each result is sorted by chunk offset; false where a dataset's index could not be read.
+//! With `source`, the nodes are read from it into buffers of their own, in batches of bounded size: for indexes that
+//! only this parse needs, however many nodes they have. Without, they are read through the reader (the HTTP
+//! driver's extent cache), where HDF5's own reads of the same datasets find them afterwards; a level with more nodes
+//! than that cache holds then costs a request per node evicted before it is parsed.
 std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
-                                     std::vector<std::vector<H5Chunk>> &chunks);
+                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source = nullptr);
 
 //! Fetches the object headers of the members of the groups whose object headers are at `group_addresses`, level by
 //! level, each level's reads concurrently: the groups' headers; their symbol table B-tree nodes and local heaps;
