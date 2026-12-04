@@ -474,6 +474,29 @@ static vector<std::pair<idx_t, idx_t>> UnitRuns(const XLongFile &file, const XLo
 	return runs;
 }
 
+//! The elements of the selected majors at positions [pos_begin, pos_end), joined where they touch; false where
+//! indptr is invalid (BuildUnits reports it)
+static bool SelectedElements(const XLongFile &file, idx_t pos_begin, idx_t pos_end, H5ElementRanges &elements) {
+	idx_t previous_hi = 0;
+	for (idx_t pos = pos_begin; pos < pos_end; pos++) {
+		idx_t lo, hi;
+		file.ElementRange(file.MajorAt(pos), lo, hi);
+		if (hi < lo || lo < previous_hi || hi > file.layout.n_elements) {
+			return false;
+		}
+		previous_hi = hi;
+		if (lo == hi) {
+			continue;
+		}
+		if (!elements.empty() && elements.back().second == lo) {
+			elements.back().second = hi;
+		} else {
+			elements.emplace_back(lo, hi);
+		}
+	}
+	return true;
+}
+
 static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindData &bind_data, idx_t file_idx) {
 	auto file = make_shared_ptr<XLongFile>();
 	file->path = bind_data.files[file_idx];
@@ -482,10 +505,8 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 	file->layout.value_type = bind_data.value_type;
 	auto &layout = file->layout;
 	Value chunk_reader;
-	if (!context.TryGetCurrentSetting("anndata_chunk_reader", chunk_reader) || chunk_reader.IsNull() ||
-	    BooleanValue::Get(chunk_reader)) {
-		file->reader->PlanSparseArrays(layout);
-	}
+	const bool use_chunk_reader = !context.TryGetCurrentSetting("anndata_chunk_reader", chunk_reader) ||
+	                              chunk_reader.IsNull() || BooleanValue::Get(chunk_reader);
 
 	idx_t lo = MinValue(bind_data.hint_lo, layout.n_obs);
 	idx_t hi = MaxValue(lo, MinValue(bind_data.hint_hi, layout.n_obs));
@@ -519,11 +540,15 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 		idx_t last = file->all_rows ? hi - 1 : file->rows.back();
 		file->indptr_base = first;
 		file->reader->ReadIndptr(layout, first, last - first + 2, file->indptr);
-		if (file->all_rows) {
-			BuildUnits(*file, lo, hi, true);
-		} else {
-			BuildUnits(*file, 0, file->rows.size(), true);
+		idx_t pos_begin = file->all_rows ? lo : 0;
+		idx_t pos_end = file->all_rows ? hi : file->rows.size();
+		// The selected rows' elements, so that a remote plan reads only their part of the chunk indexes; none, no
+		// plan (HDF5 reads nothing)
+		H5ElementRanges elements;
+		if (use_chunk_reader && SelectedElements(*file, pos_begin, pos_end, elements) && !elements.empty()) {
+			file->reader->PlanSparseArrays(layout, &elements);
 		}
+		BuildUnits(*file, pos_begin, pos_end, true);
 		break;
 	}
 	case MatrixLayout::Format::DENSE:
@@ -535,6 +560,9 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 		break;
 	case MatrixLayout::Format::CSC:
 		// Rows are scattered through every column, so a row selection cannot narrow the reads
+		if (use_chunk_reader) {
+			file->reader->PlanSparseArrays(layout);
+		}
 		file->reader->ReadIndptr(layout, 0, layout.n_var + 1, file->indptr);
 		if (!file->all_rows) {
 			file->row_selected.assign(layout.n_obs, false);

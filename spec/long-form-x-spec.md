@@ -178,7 +178,12 @@ fast. Now HDF5 only plans, and the threads read the data:
   node reads at its default size, and a larger level (MSSM_Cohort's leaves are ~50,000) evicted its own nodes
   before they were parsed, each then fetched again as a 1 MiB block per round trip. The nodes read stay with the
   open file (`H5OpenFile::chunk_index_nodes`, complete nodes by address, at most 512 MB across all open files),
-  so a later query's plan of the same matrix, such as the next batch of cells, reads none of them again.
+  so a later query's plan of the same matrix, such as the next batch of cells, reads none of them again. A CSR
+  plan is made after `indptr` is read, for the selected rows' elements only: `H5ReadChunkIndexes` descends only
+  into the children whose key span holds chunks of them (key *i* to key *i + 1* plus a chunk; the right-most child
+  unbounded), and the plans record those element ranges (`H5ArrayPlan::indexed`), outside which a read is an
+  internal error rather than zeros. One MSSM_Cohort cell's plan reads 11.8 KB of index, not its ~50,000 nodes.
+  A file without selected rows isn't planned. CSC plans stay whole, since every column holds selected rows.
 - **Fetch** without the lock: locally with positional reads (DuckDB's local file system), remotely with the HTTP
   client's `FetchDirect`. It takes a curl multi handle from a pool, so that its connections stay warm, and runs
   the transfers without the client's lock, so that threads' fetches overlap. Ranges merge across 64 KiB gaps and

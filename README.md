@@ -199,6 +199,9 @@ SELECT url, reads, cache_hit_reads, requests, bytes_fetched, retries, latency_ms
 FROM anndata_remote_stats();
 ```
 
+`chunk_index_bytes` there is how much of a file's chunk indexes `anndata_scan_x_long` has read for the cells it
+selected: it stays with the open file, so later queries of the same matrix read only the parts they add.
+
 The extension reads remote files with its own HTTP/S3 client. `SET anndata_remote_io = 'duckdb'` reads them
 through DuckDB's file system (httpfs) instead, so that httpfs's settings, secret providers, logging and caches
 apply, and `gs://` URLs work. It is slower: httpfs reads one range at a time, and a 242 MB scan that takes 6 s

@@ -299,13 +299,13 @@ public:
 	}
 
 	// The files that are open now (cached or in use), for anndata_remote_stats()
-	static std::vector<std::shared_ptr<hid_t>> OpenFiles() {
+	static std::vector<std::shared_ptr<H5OpenFile>> OpenFiles() {
 		static H5FileCache &instance = Instance();
 		std::lock_guard<std::mutex> guard(instance.mu_);
-		std::vector<std::shared_ptr<hid_t>> result;
+		std::vector<std::shared_ptr<H5OpenFile>> result;
 		for (auto &entry : instance.map_) {
 			if (auto file = entry.second.lock()) {
-				result.emplace_back(file, &file->id);
+				result.push_back(std::move(file));
 			}
 		}
 		return result;

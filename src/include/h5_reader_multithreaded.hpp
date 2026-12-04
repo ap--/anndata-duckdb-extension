@@ -313,8 +313,10 @@ public:
 
 	// Plans a sparse matrix's indices and data for ReadSparseElements to read past HDF5 (h5_chunk_reader.hpp), so
 	// that threads fetch and decode their elements in parallel; leaves the plans null where HDF5 must read them.
-	// Remote files: the chunk indexes are read a B-tree level at a time. Call before threads read the matrix.
-	void PlanSparseArrays(MatrixLayout &layout);
+	// Remote files: the chunk indexes are read a B-tree level at a time, with `elements` (sorted, not overlapping)
+	// only the branches that hold those elements' chunks, and the plans then read only those elements. Call before
+	// threads read the matrix.
+	void PlanSparseArrays(MatrixLayout &layout, const H5ElementRanges *elements = nullptr);
 
 	// indptr[start, start + count) of a sparse matrix, as int64
 	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result);
@@ -361,11 +363,13 @@ private:
 	// could not be read so (contiguous storage, or another index). With `layouts`, also each dataset's layout message
 	// (Kind::UNSUPPORTED if unread). Without `source`, the nodes stay in the HTTP driver's extent cache, for HDF5's
 	// own reads of the datasets; with it, they are read from it, and kept with the open file for later queries'
-	// plans (see H5ReadChunkIndexes). With HDF5's lock held.
+	// plans (see H5ReadChunkIndexes). With `wanted`, only the chunks of those elements of each dataset. With HDF5's
+	// lock held.
 	std::vector<std::vector<H5Chunk>> ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
 	                                                         std::vector<bool> &found,
 	                                                         std::vector<H5DatasetLayout> *layouts = nullptr,
-	                                                         H5RawSource *source = nullptr);
+	                                                         H5RawSource *source = nullptr,
+	                                                         const H5ElementRanges *wanted = nullptr);
 	// Remote files, before reading the categories of the categorical columns among `groups`: fetches the global
 	// heap collections that hold them, all at once. Their heap IDs are read and decoded past HDF5 first (through
 	// the extent cache, so that HDF5 then finds the chunk index and the chunks there too). With HDF5's lock held.

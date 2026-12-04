@@ -612,6 +612,21 @@ static void Convert(const H5ArrayPlan &plan, const uint8_t *src, idx_t count, Ph
 
 //! The byte ranges of every read: its part of a contiguous array, or the stored chunks it overlaps (in read_chunks,
 //! whose ranges start at first_range)
+//! Throws if elements [lo, hi) of a plan with a partial chunk list lie outside the ranges it was indexed for
+static void CheckIndexed(const H5ArrayPlan &plan, idx_t lo, idx_t hi) {
+	if (plan.indexed.empty() || plan.chunk_elements == 0) {
+		return;
+	}
+	// The first indexed range that ends after lo
+	auto it =
+	    std::upper_bound(plan.indexed.begin(), plan.indexed.end(), lo,
+	                     [](idx_t element, const std::pair<idx_t, idx_t> &range) { return element < range.second; });
+	if (it == plan.indexed.end() || it->first > lo || it->second < hi) {
+		throw InternalException("Elements [%llu, %llu) of '%s' are outside the ranges its chunk index was read for", lo,
+		                        hi, plan.path);
+	}
+}
+
 static void CollectRanges(const std::vector<H5ArrayRead> &reads, std::vector<std::pair<uint64_t, uint64_t>> &ranges,
                           std::vector<std::vector<const H5Chunk *>> &read_chunks, std::vector<idx_t> &first_range) {
 	read_chunks.assign(reads.size(), {});
@@ -627,6 +642,7 @@ static void CollectRanges(const std::vector<H5ArrayRead> &reads, std::vector<std
 			throw InvalidInputException("Elements [%llu, %llu) are outside '%s', which has %llu", read.lo, read.hi,
 			                            plan.path, plan.length);
 		}
+		CheckIndexed(plan, read.lo, read.hi);
 		if (plan.chunk_elements == 0) {
 			if (plan.address != HADDR_UNDEF) {
 				ranges.emplace_back(plan.address + read.lo * plan.element_size,
@@ -739,6 +755,7 @@ void H5ReadArrays(const std::vector<H5ArrayRead> &reads, H5RawSource &source) {
 				throw InvalidInputException("Elements [%llu, %llu) are outside '%s', which has %llu", read.lo, read.hi,
 				                            plan.path, plan.length);
 			}
+			CheckIndexed(plan, read.lo, read.hi);
 			if (plan.chunk_elements == 0) {
 				if (plan.address != HADDR_UNDEF) {
 					contiguous_range[order[k]] = ranges.size();

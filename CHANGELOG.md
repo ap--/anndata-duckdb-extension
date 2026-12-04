@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **A remote CSR matrix's plan reads only the chunk-index branches of the selected cells.** `anndata_scan_x_long`
+  reads `indptr` first, then only the B-tree nodes that hold the chunks of the selected rows' elements, adding to
+  them as later queries select other cells; a file without selected rows isn't planned at all.
+  `anndata_remote_stats()` reports the index kept with each file as `chunk_index_bytes`. MSSM_Cohort, one cell, a
+  fresh query from Europe: 141 s → 17 s (32 requests, 11.8 KB of index rather than all ~50,000 nodes).
 - **A remote matrix's chunk index is read once per open file, not once per query.** The B-tree nodes a plan of
   `anndata_scan_x_long` reads stay with the open file (at most 512 MB of nodes across files), so the next query
   of the same matrix, such as the next batch of cells, plans without requests: MSSM_Cohort's second query from

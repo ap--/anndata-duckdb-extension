@@ -659,7 +659,7 @@ statement ok
 RESET threads;
 
 # =============================================================================
-# Test 26: The chunk-index nodes a plan reads stay with the open file, so a later query's plan of the same matrix
+# Test 26: The chunk-index nodes a plan reads stay with the open file, so a later query's plan of the same cells
 # needs no requests for them: at least one per level of the six-level B-trees fewer
 # =============================================================================
 
@@ -682,9 +682,9 @@ statement ok
 SET VARIABLE requests_1 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
 
 query I
-SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [6]);
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [5]);
 ----
-14
+9
 
 statement ok
 SET VARIABLE requests_2 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
@@ -693,6 +693,61 @@ query I
 SELECT (getvariable('requests_1') - getvariable('requests_0')) - (getvariable('requests_2') - getvariable('requests_1')) >= 6;
 ----
 true
+
+statement ok
+RESET anndata_http_readahead_streams;
+
+# =============================================================================
+# Test 27: A plan reads only the branches of the chunk indexes that hold the selected cells' chunks, and adds the
+# others when a later query needs them
+# =============================================================================
+
+statement ok
+SET anndata_http_readahead_streams = 3;
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [0, 150, 299]))
+);
+----
+0
+
+statement ok
+SET VARIABLE index_bytes_1 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [1, 2, 100, 200, 298]))
+);
+----
+0
+
+statement ok
+SET VARIABLE index_bytes_2 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad'))
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad');
+----
+true
+
+statement ok
+SET VARIABLE index_bytes_3 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+
+# Three cells' paths through the B-trees are a small part of them; more cells add to them
+query II
+SELECT getvariable('index_bytes_1') * 4 < getvariable('index_bytes_3'),
+       getvariable('index_bytes_1') < getvariable('index_bytes_2') AND getvariable('index_bytes_2') < getvariable('index_bytes_3');
+----
+true	true
 
 statement ok
 RESET anndata_http_readahead_streams;

@@ -3104,9 +3104,9 @@ void RegisterAnndataTableFunctions(ExtensionLoader &loader) {
 		docs.Add(stats_func, {},
 		         "List the remote .h5ad files open now (the last 8 used stay open) with their read counters since "
 		         "they were opened: reads HDF5 made and how many the block cache served alone, range requests, bytes "
-		         "fetched, retries, failed reads, the measured latency and per-connection throughput, and the "
-		         "read-ahead window cap. Use it to see why a remote scan is slow; CALL enable_logging('HTTP') logs "
-		         "each request.",
+		         "fetched, retries, failed reads, the measured latency and per-connection throughput, the "
+		         "read-ahead window cap, and the bytes of chunk index kept for later queries' plans. Use it to see "
+		         "why a remote scan is slow; CALL enable_logging('HTTP') logs each request.",
 		         "SELECT url, requests, bytes_fetched, cache_hit_reads, reads FROM anndata_remote_stats();");
 		docs.Register(loader);
 	}

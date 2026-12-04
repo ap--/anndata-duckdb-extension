@@ -432,13 +432,18 @@ void H5NodeCache::Store(uint64_t address, std::vector<uint8_t> node) {
 	nodes.emplace(address, std::move(node));
 }
 
+uint64_t H5NodeCache::Bytes() const {
+	std::lock_guard<std::mutex> guard(mutex);
+	return bytes;
+}
+
 uint64_t H5NodeCache::TotalBytes() {
 	return NodeCacheTotal();
 }
 
 std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
-                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source,
-                                     H5NodeCache *cache) {
+                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source, H5NodeCache *cache,
+                                     const std::vector<H5ElementRanges> *wanted) {
 	std::vector<bool> ok(layouts.size(), false);
 	chunks.assign(layouts.size(), {});
 	if (!reader.Valid()) {
@@ -478,8 +483,23 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 			}
 		}
 	};
-	// Parses a node read into `buffer`, if it holds all of the node: its children go to next_level, a leaf's chunks to
-	// its dataset's. Returns the bytes the node takes, or 0 if `buffer` doesn't hold a node (its dataset fails).
+	// Whether a dataset's wanted elements overlap [lo, hi): always without wanted ranges, or for a dataset that isn't
+	// 1-D (its chunk offsets have one dimension and the element size's)
+	auto is_wanted = [&](size_t dataset, uint64_t lo, uint64_t hi) {
+		if (!wanted || dataset >= wanted->size() || (*wanted)[dataset].empty() ||
+		    layouts[dataset].chunk_dims.size() != 2) {
+			return true;
+		}
+		auto &ranges = (*wanted)[dataset];
+		// The first wanted range that ends after lo
+		auto it = std::upper_bound(
+		    ranges.begin(), ranges.end(), lo,
+		    [](uint64_t element, const std::pair<uint64_t, uint64_t> &range) { return element < range.second; });
+		return it != ranges.end() && it->first < hi;
+	};
+	// Parses a node read into `buffer`, if it holds all of the node: its wanted children go to next_level, a leaf's
+	// wanted chunks to its dataset's. Returns the bytes the node takes, or 0 if `buffer` doesn't hold a node (its
+	// dataset fails).
 	auto parse_node = [&](const Node &node, const std::vector<uint8_t> &buffer,
 	                      std::vector<Node> &next_level) -> uint64_t {
 		// "TREE", type 1 (raw data chunks), level, entries used, siblings, then key/child pairs and a last key.
@@ -498,6 +518,10 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 		if (node_size > buffer.size()) {
 			return node_size;
 		}
+		// Each key holds the offset of the first chunk of its child's subtree: child i holds chunks from key i up
+		// to (not including) key i + 1, so its elements end before key i + 1 plus a chunk. The right-most child is
+		// taken as unbounded.
+		std::vector<H5Chunk> children;
 		for (uint64_t i = 0; i < entries && cursor.ok; i++) {
 			H5Chunk chunk;
 			chunk.size = static_cast<uint32_t>(cursor.Uint(4));
@@ -510,15 +534,28 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 			if (!cursor.ok || !IsDefined(chunk.address, sizeof_addr)) {
 				break;
 			}
-			if (node_level > 0) {
-				next_level.push_back({chunk.address, node.dataset});
-			} else {
-				chunks[node.dataset].push_back(std::move(chunk));
-			}
+			children.push_back(std::move(chunk));
 		}
 		if (!cursor.ok) {
 			ok[node.dataset] = false;
 			return 0;
+		}
+		const uint64_t chunk_extent = layouts[node.dataset].chunk_dims[0];
+		for (size_t i = 0; i < children.size(); i++) {
+			auto &child = children[i];
+			uint64_t lo = child.offset.empty() ? 0 : child.offset[0];
+			if (node_level == 0) {
+				if (is_wanted(node.dataset, lo, lo + chunk_extent)) {
+					chunks[node.dataset].push_back(std::move(child));
+				}
+				continue;
+			}
+			uint64_t hi = i + 1 < children.size() && !children[i + 1].offset.empty()
+			                  ? children[i + 1].offset[0] + chunk_extent
+			                  : UINT64_MAX;
+			if (is_wanted(node.dataset, lo, hi)) {
+				next_level.push_back({child.address, node.dataset});
+			}
 		}
 		return node_size;
 	};
