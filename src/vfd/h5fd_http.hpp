@@ -159,6 +159,7 @@ struct RemoteFileStats {
 	double latency_seconds = 0;
 	double throughput = 0; // bytes per second per connection
 	uint64_t max_readahead = 0;
+	uint64_t open_connections = 0; // sockets open now: in use, and kept for reuse
 };
 
 // Counters of `file` if the HTTP driver reads it; false otherwise. Call with HDF5's lock held.
@@ -195,6 +196,12 @@ bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf
 
 // The range requests the client keeps in flight
 size_t RemoteConcurrency(HttpClient &client);
+
+// The sockets the client's connections hold open now, in use or kept for reuse
+int64_t RemoteOpenConnections(HttpClient &client);
+
+// Closes the connections the client keeps for reuse, while nothing reads its file; returns how many it closed
+int64_t CloseRemoteIdleConnections(HttpClient &client);
 
 // The bytes the extent cache of `file` (PrefetchRemoteExtents) holds before it evicts; 0 if another driver reads it.
 // Call with HDF5's lock held.

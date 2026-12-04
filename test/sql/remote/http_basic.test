@@ -904,3 +904,38 @@ RESET anndata_debug_frame_unit_rows;
 
 statement ok
 RESET anndata_http_block_size;
+
+# =============================================================================
+# Test 32: A file's connections stay open for the next query, unless the files no query reads hold more than
+# anndata_http_idle_connections: then those of the least recently read files close when a query ends. (This test
+# server closes every connection after its answer, so only closing them all, and reading on, can be seen here.)
+# =============================================================================
+
+statement ok
+SET threads = 4;
+
+statement ok
+SET anndata_http_idle_connections = 0;
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [4, 5]);
+----
+true
+
+query I
+SELECT sum(open_connections) FROM anndata_remote_stats() WHERE url LIKE '%test_large_sparse.h5ad';
+----
+0
+
+# ... and the next query opens new ones
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [6, 7]))
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [6, 7]);
+----
+true
+
+statement ok
+RESET anndata_http_idle_connections;
+
+statement ok
+RESET threads;

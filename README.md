@@ -169,6 +169,7 @@ with several concurrent range requests. These settings apply to files opened aft
 | `anndata_http_concurrency` | 8 | Range requests in flight per file |
 | `anndata_http_readahead_streams` | 4 | Sequential read streams tracked per file |
 | `anndata_http_max_readahead` | 0 (auto) | Largest read-ahead window in bytes. Auto: at least 8 MiB, or twice the measured latency × throughput × concurrency, at most half the cache |
+| `anndata_http_idle_connections` | 256 | Connections kept open to files no query is reading, for later queries; beyond them, those of the files read least recently close when a query ends. Applies at once |
 
 X's `data` and `indices` (in `anndata_scan_x_long`) are read past HDF5: their chunks are fetched concurrently
 and decoded (deflate, shuffle, Fletcher-32, LZF) by the scan's threads, so that more threads read faster,
@@ -201,6 +202,7 @@ FROM anndata_remote_stats();
 
 `chunk_index_bytes` there is how much of a file's chunk indexes `anndata_scan_x_long` has read for the cells it
 selected: it stays with the open file, so later queries of the same matrix read only the parts they add.
+`open_connections` is how many sockets the file's connections hold open, in use or kept for the next query.
 
 The extension reads remote files with its own HTTP/S3 client. `SET anndata_remote_io = 'duckdb'` reads them
 through DuckDB's file system (httpfs) instead, so that httpfs's settings, secret providers, logging and caches

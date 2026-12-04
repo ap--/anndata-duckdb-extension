@@ -79,6 +79,8 @@ struct H5OpenFile {
 	}
 
 	hid_t id;
+	// The HTTP driver's client of a remote file (nullptr otherwise), for as long as the file is open
+	HttpClient *http = nullptr;
 	// The chunk-index B-tree nodes of its matrices read so far (remote files), for later queries' plans
 	H5NodeCache chunk_index_nodes;
 };
@@ -109,6 +111,9 @@ public:
 		size_t retry_throttled_wait_ms = 0;
 		// anndata_remote_io = 'duckdb': read remote files through DuckDB's file system (httpfs) instead of curl
 		bool duckdb_io = false;
+		// Connections kept open to remote files that no reader uses (anndata_http_idle_connections); applies when a
+		// reader lets go of a file (Release), so it is not part of the fingerprint
+		size_t idle_connections = 256;
 		// The connection opening the file: the destination of request logs, and DuckDB's file system (and secrets)
 		// for duckdb_io. Only used while opening; not part of the fingerprint.
 		ClientContext *context = nullptr;
@@ -285,6 +290,11 @@ public:
 		}
 
 		auto handle = std::make_shared<H5OpenFile>(file);
+#ifndef DUCKDB_NO_REMOTE_VFD
+		if (is_remote && !via_duckdb) {
+			handle->http = GetRemoteClient(file);
+		}
+#endif
 
 		// Store weak pointer in cache
 		instance.map_[key] = handle;
@@ -296,6 +306,49 @@ public:
 		}
 
 		return handle;
+	}
+
+	// Lets go of a reader's reference to `file`. Then, while the connections of all remote files are more than
+	// max_idle_connections, closes those of the files no reader uses, least recently used first: each keeps the
+	// connections of its requests in flight at once for reuse, and the files the cache holds open would otherwise
+	// keep them all (curl built on select(), as macOS's, fails once a process has 1024 descriptors open).
+	static void Release(std::shared_ptr<H5OpenFile> &file, size_t max_idle_connections) {
+		static H5FileCache &instance = Instance();
+		std::lock_guard<std::mutex> guard(instance.mu_);
+		file.reset();
+#ifndef DUCKDB_NO_REMOTE_VFD
+		int64_t total = 0;
+		for (auto &entry : instance.map_) {
+			auto open = entry.second.lock();
+			if (open && open->http) {
+				total += RemoteOpenConnections(*open->http);
+			}
+		}
+		// None to keep: close those of every idle file, whatever this count says
+		if (max_idle_connections > 0 && total <= static_cast<int64_t>(max_idle_connections)) {
+			return;
+		}
+		// No reader uses a file the LRU list alone holds (as often as it is listed there)
+		std::unordered_map<const H5OpenFile *, int64_t> listed;
+		for (auto &open : instance.lru_list_) {
+			listed[open.get()]++;
+		}
+		for (auto it = instance.lru_list_.rbegin(); it != instance.lru_list_.rend(); ++it) {
+			auto &open = *it;
+			auto count = listed.find(open.get());
+			if (max_idle_connections > 0 && total <= static_cast<int64_t>(max_idle_connections)) {
+				break;
+			}
+			if (!open->http || count == listed.end() || open.use_count() > count->second) {
+				continue;
+			}
+			listed.erase(count); // once per file
+			auto lock = H5GlobalLock::Acquire();
+			total -= CloseRemoteIdleConnections(*open->http);
+		}
+#else
+		(void)max_idle_connections;
+#endif
 	}
 
 	// The files that are open now (cached or in use), for anndata_remote_stats()

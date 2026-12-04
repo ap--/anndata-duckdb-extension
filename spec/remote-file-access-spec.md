@@ -572,6 +572,24 @@ connection's queries.
 It is not the default: httpfs reads one range at a time per handle. A full `anndata_scan_x_long` of the 242 MB
 file at 90 ms took 32 s, against 6.1 s through the curl driver; the obs scan 2.7 s against 0.5 s.
 
+### Connections
+
+Each open file's client keeps the connections of its requests for reuse: its own handle's (opening, single
+reads), its multi handle's (read-ahead and extent prefetches, at most max(concurrency, min(16 × concurrency,
+128)) in flight, `CURLMOPT_MAXCONNECTS` as many), and one pooled multi handle per thread reading past HDF5
+(`FetchDirect`, `concurrency` each); a wider burst (B-tree nodes) runs on a multi handle closed after it. curl's
+default keeps every connection a multi handle ever had once its transfers are removed, so at a concurrency of 32
+a file kept 512 after an extent prefetch, and eight open files a process's sockets past 1024, where curl built
+on `select()` (macOS's) fails every transfer (`CURLM_UNRECOVERABLE_POLL`).
+
+`curl` reports each connection's sockets to `OPENSOCKETFUNCTION`/`CLOSESOCKETFUNCTION` callbacks, which count
+them per client (`anndata_remote_stats().open_connections`, the same as `lsof`). When a reader lets go of a file,
+`H5FileCache::Release` totals them over the open files, and while that exceeds `anndata_http_idle_connections`
+(256), closes the connections of the files no reader uses, least recently used first: their multi handles are
+cleaned up and their own handle replaced by a copy without its connection (`curl_easy_duphandle`). 0 closes those
+of every idle file. After 4,857 scattered cells of a 36 GB file with 4 threads and a concurrency of 32, one file
+held 115 sockets.
+
 ### Retries and read errors
 
 Every range request (and the HEAD at open) is retried when a later attempt can succeed: curl transport errors

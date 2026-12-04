@@ -50,6 +50,9 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 
 	// Get shared file handle from cache
 	log_context = remote_config ? remote_config->context : nullptr;
+	if (remote_config) {
+		max_idle_connections = remote_config->idle_connections;
+	}
 	is_remote = file_path.rfind("http://", 0) == 0 || file_path.rfind("https://", 0) == 0 ||
 	            file_path.rfind("s3://", 0) == 0 || file_path.rfind("s3a://", 0) == 0;
 	try {
@@ -72,9 +75,11 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 }
 
 H5ReaderMultithreaded::~H5ReaderMultithreaded() {
-	// The file is closed when its last reference is released
+	// The file is closed when its last reference is released, by the file cache
 	file_handle.reset();
-	open_file.reset();
+	if (open_file) {
+		H5FileCache::Release(open_file, max_idle_connections);
+	}
 }
 
 // Helper method to check if a group exists

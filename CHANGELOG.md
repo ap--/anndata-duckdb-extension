@@ -163,6 +163,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **Open remote files kept every connection they had opened.** Each file's curl handles kept their connections
+  for reuse with no bound once their transfers were done: up to 512 after an extent prefetch at
+  `anndata_http_concurrency = 32`, ~100 after a scan with 4 threads, until the file closed. With eight files
+  cached that is hundreds of sockets per process, and on macOS, whose curl waits with `select()`, transfers fail
+  past 1024 descriptors.
+  - A file's extent prefetches keep at most 128 requests in flight, and its multi handles keep at most as many
+    connections as they have requests in flight.
+  - When a query ends, the connections of the files no query reads close, least recently read first, while the
+    process holds more than `anndata_http_idle_connections` (256; 0 closes them all).
+  - `anndata_remote_stats()` reports each file's `open_connections`.
 - **Planning a remote matrix with more chunk-index nodes than the extent cache holds took hours.**
   `anndata_scan_x_long` read a matrix's chunk indexes a B-tree level at a time into the HTTP driver's extent cache
   (16 MB by default, ~4,000 node reads), so a larger level evicted its own nodes before they were parsed, and each

@@ -43,6 +43,10 @@ const SizeSetting SIZE_SETTINGS[] = {
      "Largest read-ahead window in bytes for a sequential read of a remote .h5ad file. 0 (the default) sizes it "
      "from the observed latency and throughput: at least 8 MiB, at most half the cache.",
      &H5FileCache::RemoteConfig::max_readahead, 0, 1024 * GIB},
+    {"anndata_http_idle_connections",
+     "Connections the anndata extension keeps open to remote .h5ad files that no query is reading, for later "
+     "queries to reuse; beyond them, those of the files read least recently are closed when a query ends.",
+     &H5FileCache::RemoteConfig::idle_connections, 0, 65536},
 };
 
 template <idx_t INDEX>
@@ -58,9 +62,9 @@ void ValidateSizeSetting(ClientContext &context, SetScope scope, Value &paramete
 	}
 }
 
-const set_option_callback_t SIZE_VALIDATORS[] = {ValidateSizeSetting<0>, ValidateSizeSetting<1>,
-                                                 ValidateSizeSetting<2>, ValidateSizeSetting<3>,
-                                                 ValidateSizeSetting<4>, ValidateSizeSetting<5>};
+const set_option_callback_t SIZE_VALIDATORS[] = {ValidateSizeSetting<0>, ValidateSizeSetting<1>, ValidateSizeSetting<2>,
+                                                 ValidateSizeSetting<3>, ValidateSizeSetting<4>, ValidateSizeSetting<5>,
+                                                 ValidateSizeSetting<6>};
 
 static_assert(sizeof(SIZE_SETTINGS) / sizeof(SIZE_SETTINGS[0]) == sizeof(SIZE_VALIDATORS) / sizeof(SIZE_VALIDATORS[0]),
               "one validator per size setting");

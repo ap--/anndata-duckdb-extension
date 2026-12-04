@@ -30,6 +30,7 @@
 #include <openssl/sha.h>
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 // C++11 compatibility: make_unique not available until C++14
@@ -668,6 +669,7 @@ public:
 		}
 		error_buffer_[0] = '\0';
 		curl_easy_setopt(curl_, CURLOPT_ERRORBUFFER, error_buffer_);
+		CountSockets(curl_);
 	}
 
 	~HttpClient() {
@@ -982,6 +984,11 @@ public:
 	// those ranges one by one.
 	static constexpr uint64_t EXTENT_GAP = uint64_t(64) * 1024;
 	static constexpr size_t EXTENT_CONCURRENCY = 16;
+	// Small requests in flight at most, however high the concurrency: as many connections stay open for reuse
+	static constexpr size_t MAX_SMALL_IN_FLIGHT = 128;
+	size_t SmallRangesInFlight() const {
+		return std::max(config_.concurrency, std::min(config_.concurrency * EXTENT_CONCURRENCY, MAX_SMALL_IN_FLIGHT));
+	}
 	void PrefetchExtents(std::vector<std::pair<uint64_t, uint64_t>> ranges) {
 		std::lock_guard<std::recursive_mutex> guard(mutex_);
 		std::vector<std::pair<uint64_t, uint64_t>> needed;
@@ -1014,10 +1021,9 @@ public:
 		if (!large.empty()) {
 			PrefetchRanges(large);
 		}
-		FetchConcurrently(
-		    small, config_.concurrency * EXTENT_CONCURRENCY, [&](size_t index, const std::vector<uint8_t> &data) {
-			    StoreExtent(small[index].first, std::vector<uint8_t>(data.data(), data.data() + small[index].second));
-		    });
+		FetchConcurrently(small, SmallRangesInFlight(), [&](size_t index, const std::vector<uint8_t> &data) {
+			StoreExtent(small[index].first, std::vector<uint8_t>(data.data(), data.data() + small[index].second));
+		});
 	}
 
 	// Tracks at least `streams` sequential read streams (at most 256): a scan reading many datasets in turn, such as
@@ -1047,6 +1053,7 @@ public:
 		stats.latency_seconds = latency_seconds_;
 		stats.throughput = throughput_;
 		stats.max_readahead = MaxReadaheadBlocks() * cache_.GetBlockSize();
+		stats.open_connections = static_cast<uint64_t>(std::max<int64_t>(0, open_sockets_));
 	}
 
 private:
@@ -1073,6 +1080,8 @@ private:
 			if (!multi_) {
 				return;
 			}
+			// Keeps as many connections for reuse as its widest burst has in flight, not all it ever opened
+			curl_multi_setopt(multi_, CURLMOPT_MAXCONNECTS, static_cast<long>(SmallRangesInFlight()));
 		}
 		FetchWith(multi_, requests, max_in_flight, arrived);
 	}
@@ -1106,6 +1115,9 @@ public:
 			if (!multi) {
 				return;
 			}
+			if (pooled) {
+				curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, static_cast<long>(config_.concurrency));
+			}
 		}
 		FetchWith(multi, requests, max_in_flight, arrived);
 		if (!pooled) {
@@ -1123,6 +1135,32 @@ public:
 	// Bytes the extent cache holds before it evicts, least recently used first
 	size_t ExtentBudget() const {
 		return std::max<size_t>(size_t(4) * 1024 * 1024, config_.cache_size / 4);
+	}
+
+	// The sockets this client's connections hold open now: in use, and kept by its curl handles for reuse
+	int64_t OpenSockets() const {
+		return open_sockets_;
+	}
+
+	// Closes the connections the client keeps for later requests (its multi handles', and its own handle's); the
+	// requests after open new ones. Only while nothing reads the file. Returns how many sockets were closed.
+	int64_t CloseIdleConnections() {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		auto before = open_sockets_.load();
+		for (auto multi : idle_multis_) {
+			curl_multi_cleanup(multi);
+		}
+		idle_multis_.clear();
+		if (multi_) {
+			curl_multi_cleanup(multi_);
+			multi_ = nullptr;
+		}
+		// A copy of the handle has its options but not its connection
+		if (CURL *fresh = curl_easy_duphandle(curl_)) {
+			curl_easy_cleanup(curl_);
+			curl_ = fresh;
+		}
+		return before - open_sockets_.load();
 	}
 
 private:
@@ -1162,6 +1200,7 @@ private:
 			curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, WriteCallback);
 			curl_easy_setopt(easy, CURLOPT_WRITEDATA, &transfer->data);
 			curl_easy_setopt(easy, CURLOPT_PRIVATE, transfer.get());
+			CountSockets(easy);
 			if (config_.s3_access_key[0] != '\0') {
 				transfer->headers =
 				    CreateS3AuthHeaders(url_, "bytes=" + std::to_string(offset) + "-" + std::to_string(last));
@@ -1397,6 +1436,32 @@ private:
 	}
 
 	std::chrono::steady_clock::time_point fail_fast_until_ {};
+
+	// Sockets opened and not closed yet, by all of this client's curl handles (OpenSockets)
+	std::atomic<int64_t> open_sockets_ {0};
+	static curl_socket_t OpenSocket(void *client, curlsocktype purpose, struct curl_sockaddr *address) {
+		(void)purpose;
+		curl_socket_t socket_fd = socket(address->family, address->socktype, address->protocol);
+		if (socket_fd != CURL_SOCKET_BAD) {
+			static_cast<HttpClient *>(client)->open_sockets_++;
+		}
+		return socket_fd;
+	}
+	static int CloseSocket(void *client, curl_socket_t socket_fd) {
+		static_cast<HttpClient *>(client)->open_sockets_--;
+#ifdef _WIN32
+		return closesocket(socket_fd);
+#else
+		return close(socket_fd);
+#endif
+	}
+	// Has the client count the sockets of `easy`'s connections (curl keeps the callbacks with each connection)
+	void CountSockets(CURL *easy) {
+		curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, OpenSocket);
+		curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, this);
+		curl_easy_setopt(easy, CURLOPT_CLOSESOCKETFUNCTION, CloseSocket);
+		curl_easy_setopt(easy, CURLOPT_CLOSESOCKETDATA, this);
+	}
 
 	// Link measurements from completed range requests, as moving averages: the time to the first byte, and the
 	// rate at which one connection then receives
@@ -2187,6 +2252,14 @@ bool ReadRemoteRange(HttpClient &client, uint64_t offset, size_t size, void *buf
 
 size_t RemoteConcurrency(HttpClient &client) {
 	return client.GetConcurrency();
+}
+
+int64_t RemoteOpenConnections(HttpClient &client) {
+	return client.OpenSockets();
+}
+
+int64_t CloseRemoteIdleConnections(HttpClient &client) {
+	return client.CloseIdleConnections();
 }
 
 size_t RemoteExtentBudget(hid_t file) {

@@ -421,6 +421,8 @@ private:
 	// The file, shared through H5FileCache, and its handle (sharing its ownership)
 	std::shared_ptr<H5OpenFile> open_file;
 	std::shared_ptr<hid_t> file_handle;
+	// anndata_http_idle_connections when the reader was made, applied when it lets go of the file
+	size_t max_idle_connections = 256;
 	std::string file_path;
 
 	// Helper methods
