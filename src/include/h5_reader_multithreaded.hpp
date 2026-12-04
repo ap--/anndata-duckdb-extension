@@ -360,8 +360,8 @@ private:
 	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time; found is false where they
 	// could not be read so (contiguous storage, or another index). With `layouts`, also each dataset's layout message
 	// (Kind::UNSUPPORTED if unread). Without `source`, the nodes stay in the HTTP driver's extent cache, for HDF5's
-	// own reads of the datasets; with it, they are read from it and not cached (see H5ReadChunkIndexes). With
-	// HDF5's lock held.
+	// own reads of the datasets; with it, they are read from it, and kept with the open file for later queries'
+	// plans (see H5ReadChunkIndexes). With HDF5's lock held.
 	std::vector<std::vector<H5Chunk>> ReadRemoteChunkIndexes(const std::vector<hid_t> &datasets,
 	                                                         std::vector<bool> &found,
 	                                                         std::vector<H5DatasetLayout> *layouts = nullptr,
@@ -394,7 +394,8 @@ private:
 	void ReadDenseMatrix(const std::string &path, idx_t obs_start, idx_t obs_count, idx_t var_start, idx_t var_count,
 	                     std::vector<double> &values);
 
-	// File handle using shared cache
+	// The file, shared through H5FileCache, and its handle (sharing its ownership)
+	std::shared_ptr<H5OpenFile> open_file;
 	std::shared_ptr<hid_t> file_handle;
 	std::string file_path;
 

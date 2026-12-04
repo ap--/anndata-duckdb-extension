@@ -54,7 +54,10 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 	            file_path.rfind("s3://", 0) == 0 || file_path.rfind("s3a://", 0) == 0;
 	try {
 		RemoteLogScope log_scope(log_context);
-		file_handle = H5FileCache::Open(file_path, remote_config);
+		open_file = H5FileCache::Open(file_path, remote_config);
+		if (open_file) {
+			file_handle = std::shared_ptr<hid_t>(open_file, &open_file->id);
+		}
 		if (!file_handle || *file_handle < 0) {
 			throw IOException("Failed to get valid file handle from cache");
 		}
@@ -69,8 +72,9 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 }
 
 H5ReaderMultithreaded::~H5ReaderMultithreaded() {
-	// File handle will be closed by shared_ptr when last reference is released
+	// The file is closed when its last reference is released
 	file_handle.reset();
+	open_file.reset();
 }
 
 // Helper method to check if a group exists

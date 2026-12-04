@@ -3,6 +3,7 @@
 #include "include/h5_handles.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #ifndef DUCKDB_NO_REMOTE_VFD
@@ -402,8 +403,42 @@ bool H5ReadLayout(const std::vector<H5HeaderMessage> &messages, uint8_t sizeof_a
 	return false;
 }
 
+static std::atomic<uint64_t> &NodeCacheTotal() {
+	static std::atomic<uint64_t> total {0};
+	return total;
+}
+
+H5NodeCache::~H5NodeCache() {
+	NodeCacheTotal() -= bytes;
+}
+
+bool H5NodeCache::Find(uint64_t address, std::vector<uint8_t> &out) const {
+	std::lock_guard<std::mutex> guard(mutex);
+	auto it = nodes.find(address);
+	if (it == nodes.end()) {
+		return false;
+	}
+	out = it->second;
+	return true;
+}
+
+void H5NodeCache::Store(uint64_t address, std::vector<uint8_t> node) {
+	std::lock_guard<std::mutex> guard(mutex);
+	if (nodes.count(address) || NodeCacheTotal() + node.size() > BUDGET) {
+		return;
+	}
+	bytes += node.size();
+	NodeCacheTotal() += node.size();
+	nodes.emplace(address, std::move(node));
+}
+
+uint64_t H5NodeCache::TotalBytes() {
+	return NodeCacheTotal();
+}
+
 std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5DatasetLayout> &layouts,
-                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source) {
+                                     std::vector<std::vector<H5Chunk>> &chunks, H5RawSource *source,
+                                     H5NodeCache *cache) {
 	std::vector<bool> ok(layouts.size(), false);
 	chunks.assign(layouts.size(), {});
 	if (!reader.Valid()) {
@@ -443,9 +478,10 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 			}
 		}
 	};
-	// Parses a node read into `buffer`: its children go to next_level, a leaf's chunks to its dataset's. Returns the
-	// bytes the node takes if `buffer` holds less of it (nothing parsed), else 0.
-	auto parse_node = [&](const Node &node, const std::vector<uint8_t> &buffer, std::vector<Node> &next_level) {
+	// Parses a node read into `buffer`, if it holds all of the node: its children go to next_level, a leaf's chunks to
+	// its dataset's. Returns the bytes the node takes, or 0 if `buffer` doesn't hold a node (its dataset fails).
+	auto parse_node = [&](const Node &node, const std::vector<uint8_t> &buffer,
+	                      std::vector<Node> &next_level) -> uint64_t {
 		// "TREE", type 1 (raw data chunks), level, entries used, siblings, then key/child pairs and a last key.
 		// A key: chunk size (4), filter mask (4), then the chunk's offset in each dimension (8 bytes each).
 		const size_t dimensionality = layouts[node.dataset].chunk_dims.size();
@@ -453,14 +489,14 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 		Cursor cursor(buffer);
 		if (!cursor.Signature("TREE") || cursor.Uint(1) != 1) {
 			ok[node.dataset] = false;
-			return uint64_t(0);
+			return 0;
 		}
 		auto node_level = cursor.Uint(1);
 		auto entries = cursor.Uint(2);
 		cursor.Skip(size_t(2) * sizeof_addr);
-		uint64_t needed = cursor.pos + entries * (key_size + sizeof_addr) + key_size;
-		if (needed > buffer.size()) {
-			return needed;
+		uint64_t node_size = cursor.pos + entries * (key_size + sizeof_addr) + key_size;
+		if (node_size > buffer.size()) {
+			return node_size;
 		}
 		for (uint64_t i = 0; i < entries && cursor.ok; i++) {
 			H5Chunk chunk;
@@ -482,8 +518,22 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 		}
 		if (!cursor.ok) {
 			ok[node.dataset] = false;
+			return 0;
 		}
-		return uint64_t(0);
+		return node_size;
+	};
+	// Parses a node read whole into `buffer` and keeps it in the cache; false if `buffer` holds only part of it
+	auto parse_and_keep = [&](const Node &node, std::vector<uint8_t> &buffer, std::vector<Node> &next_level,
+	                          uint64_t &node_size) {
+		node_size = parse_node(node, buffer, next_level);
+		if (node_size > buffer.size()) {
+			return false;
+		}
+		if (cache && node_size > 0 && ok[node.dataset]) {
+			buffer.resize(node_size);
+			cache->Store(node.address, std::move(buffer));
+		}
+		return true;
 	};
 
 	for (size_t depth = 0; !level.empty() && depth < 32; depth++) {
@@ -491,9 +541,16 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 		for (size_t begin = 0; begin < level.size(); begin += batch_size) {
 			std::vector<Node> nodes;
 			std::vector<std::pair<uint64_t, uint64_t>> ranges;
+			std::vector<uint8_t> cached;
 			for (size_t i = begin; i < level.size() && i < begin + batch_size; i++) {
 				auto &node = level[i];
 				if (!ok[node.dataset]) {
+					continue;
+				}
+				if (cache && cache->Find(node.address, cached)) {
+					if (parse_node(node, cached, next_level) > cached.size()) {
+						ok[node.dataset] = false;
+					}
 					continue;
 				}
 				if (node.address >= file_size) {
@@ -512,23 +569,24 @@ std::vector<bool> H5ReadChunkIndexes(H5RawReader &reader, const std::vector<H5Da
 				if (!ok[nodes[k].dataset]) {
 					continue;
 				}
-				auto needed = parse_node(nodes[k], buffers[k], next_level);
-				if (needed == 0) {
+				uint64_t node_size = 0;
+				if (parse_and_keep(nodes[k], buffers[k], next_level, node_size)) {
 					continue;
 				}
-				if (needed > file_size - nodes[k].address) {
+				if (node_size > file_size - nodes[k].address) {
 					ok[nodes[k].dataset] = false;
 					continue;
 				}
 				larger.push_back(nodes[k]);
-				larger_ranges.emplace_back(nodes[k].address, needed);
+				larger_ranges.emplace_back(nodes[k].address, node_size);
 			}
 			if (larger.empty()) {
 				continue;
 			}
 			read_nodes(larger_ranges, buffers);
 			for (size_t k = 0; k < larger.size(); k++) {
-				if (ok[larger[k].dataset] && parse_node(larger[k], buffers[k], next_level) > 0) {
+				uint64_t node_size = 0;
+				if (ok[larger[k].dataset] && !parse_and_keep(larger[k], buffers[k], next_level, node_size)) {
 					ok[larger[k].dataset] = false;
 				}
 			}

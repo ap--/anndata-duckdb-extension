@@ -18,6 +18,7 @@
 #endif
 
 #include "h5_handles.hpp"
+#include "h5_format.hpp"
 #include <hdf5.h>
 
 // Include our HTTP VFD for HTTP/HTTPS/S3 URLs
@@ -38,7 +39,7 @@ class H5GlobalLock {
 public:
 	static std::recursive_mutex &GetMutex() {
 		// Never destroyed: H5FileCache's instance is created before this mutex, so it is destroyed after it at exit,
-		// and closing its cached files (H5FileDeleter) takes this lock. A destroyed mutex aborts the process
+		// and closing its cached files (~H5OpenFile) takes this lock. A destroyed mutex aborts the process
 		// ("recursive_mutex lock failed") on every exit after a file was opened.
 		static auto *mu = new std::recursive_mutex();
 		return *mu;
@@ -64,15 +65,22 @@ private:
 	}
 };
 
-struct H5FileDeleter {
-	void operator()(hid_t *id) const {
-		if (id && *id >= 0) {
-			// Force closing of all open objects under this file
-			auto lock = H5GlobalLock::Acquire();
-			H5Fclose(*id);
-		}
-		delete id;
+// An open HDF5 file, and what is kept with it for as long as it stays open
+struct H5OpenFile {
+	explicit H5OpenFile(hid_t id_p) : id(id_p) {
 	}
+	H5OpenFile(const H5OpenFile &) = delete;
+	H5OpenFile &operator=(const H5OpenFile &) = delete;
+	~H5OpenFile() {
+		if (id >= 0) {
+			auto lock = H5GlobalLock::Acquire();
+			H5Fclose(id);
+		}
+	}
+
+	hid_t id;
+	// The chunk-index B-tree nodes of its matrices read so far (remote files), for later queries' plans
+	H5NodeCache chunk_index_nodes;
 };
 
 class H5FileCache {
@@ -124,7 +132,7 @@ public:
 		}
 	};
 
-	static std::shared_ptr<hid_t> Open(const std::string &path, const RemoteConfig *remote_config = nullptr) {
+	static std::shared_ptr<H5OpenFile> Open(const std::string &path, const RemoteConfig *remote_config = nullptr) {
 		static H5FileCache &instance = Instance();
 		std::lock_guard<std::mutex> guard(instance.mu_);
 
@@ -276,8 +284,7 @@ public:
 			}
 		}
 
-		// Create shared pointer with custom deleter
-		std::shared_ptr<hid_t> handle(new hid_t(file), H5FileDeleter {});
+		auto handle = std::make_shared<H5OpenFile>(file);
 
 		// Store weak pointer in cache
 		instance.map_[key] = handle;
@@ -297,8 +304,8 @@ public:
 		std::lock_guard<std::mutex> guard(instance.mu_);
 		std::vector<std::shared_ptr<hid_t>> result;
 		for (auto &entry : instance.map_) {
-			if (auto handle = entry.second.lock()) {
-				result.push_back(std::move(handle));
+			if (auto file = entry.second.lock()) {
+				result.emplace_back(file, &file->id);
 			}
 		}
 		return result;
@@ -328,13 +335,13 @@ private:
 	H5FileCache &operator=(H5FileCache &&) = delete;
 
 	std::mutex mu_;
-	std::unordered_map<std::string, std::weak_ptr<hid_t>> map_;
+	std::unordered_map<std::string, std::weak_ptr<H5OpenFile>> map_;
 
 	// LRU cache to keep recently-used handles alive (prevents re-opening)
 	static constexpr size_t MAX_CACHED_HANDLES = 8;
-	std::list<std::shared_ptr<hid_t>> lru_list_;
+	std::list<std::shared_ptr<H5OpenFile>> lru_list_;
 
-	void AddToLRU(std::shared_ptr<hid_t> handle) {
+	void AddToLRU(std::shared_ptr<H5OpenFile> handle) {
 		// Add to front of LRU list
 		lru_list_.push_front(handle);
 		// Remove oldest if over limit

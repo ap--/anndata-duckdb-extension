@@ -222,7 +222,8 @@ std::vector<std::vector<H5Chunk>> H5ReaderMultithreaded::ReadRemoteChunkIndexes(
 		}
 	}
 	std::vector<std::vector<H5Chunk>> chunks;
-	auto ok = H5ReadChunkIndexes(reader, chunked, chunks, source);
+	auto ok = H5ReadChunkIndexes(reader, chunked, chunks, source,
+	                             source && open_file ? &open_file->chunk_index_nodes : nullptr);
 	for (idx_t k = 0; k < indexed.size(); k++) {
 		if (ok[k]) {
 			found[indexed[k]] = true;
@@ -249,7 +250,8 @@ void H5ReaderMultithreaded::PlanSparseArrays(MatrixLayout &layout) {
 		std::vector<bool> found(2, false);
 		std::vector<std::vector<H5Chunk>> chunks;
 		if (is_remote) {
-			// Only the reads past HDF5 use these indexes: their nodes need not stay in the HTTP driver's caches
+			// Only the reads past HDF5 use these indexes: their nodes need not stay in the HTTP driver's caches, and
+			// are kept with the open file instead, for later queries
 			chunks = ReadRemoteChunkIndexes({indices.get(), data.get()}, found, nullptr, raw_source.get());
 		}
 		std::shared_ptr<H5ArrayPlan> plans[2];

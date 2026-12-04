@@ -657,3 +657,42 @@ endloop
 
 statement ok
 RESET threads;
+
+# =============================================================================
+# Test 26: The chunk-index nodes a plan reads stay with the open file, so a later query's plan of the same matrix
+# needs no requests for them: at least one per level of the six-level B-trees fewer
+# =============================================================================
+
+# A changed setting opens the file again, without the nodes of Test 25's queries
+statement ok
+SET anndata_http_readahead_streams = 2;
+
+statement ok
+SELECT count(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad');
+
+statement ok
+SET VARIABLE requests_0 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [5]);
+----
+9
+
+statement ok
+SET VARIABLE requests_1 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+
+query I
+SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [6]);
+----
+14
+
+statement ok
+SET VARIABLE requests_2 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+
+query I
+SELECT (getvariable('requests_1') - getvariable('requests_0')) - (getvariable('requests_2') - getvariable('requests_1')) >= 6;
+----
+true
+
+statement ok
+RESET anndata_http_readahead_streams;

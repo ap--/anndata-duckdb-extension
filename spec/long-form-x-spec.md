@@ -176,7 +176,9 @@ fast. Now HDF5 only plans, and the threads read the data:
   concurrently (at least 128 small requests in flight), since HDF5 would read them a node per round trip. The
   nodes go into buffers of their own, 8,192 at a time, not the HTTP driver's extent cache: that holds ~4,000
   node reads at its default size, and a larger level (MSSM_Cohort's leaves are ~50,000) evicted its own nodes
-  before they were parsed, each then fetched again as a 1 MiB block per round trip.
+  before they were parsed, each then fetched again as a 1 MiB block per round trip. The nodes read stay with the
+  open file (`H5OpenFile::chunk_index_nodes`, complete nodes by address, at most 512 MB across all open files),
+  so a later query's plan of the same matrix, such as the next batch of cells, reads none of them again.
 - **Fetch** without the lock: locally with positional reads (DuckDB's local file system), remotely with the HTTP
   client's `FetchDirect`. It takes a curl multi handle from a pool, so that its connections stay warm, and runs
   the transfers without the client's lock, so that threads' fetches overlap. Ranges merge across 64 KiB gaps and

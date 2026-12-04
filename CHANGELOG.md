@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **A remote matrix's chunk index is read once per open file, not once per query.** The B-tree nodes a plan of
+  `anndata_scan_x_long` reads stay with the open file (at most 512 MB of nodes across files), so the next query
+  of the same matrix, such as the next batch of cells, plans without requests: MSSM_Cohort's second query from
+  Europe 130 s → 0.7 s.
 - **`anndata_scan_x_long` reads X's data and indices past HDF5, so threads read in parallel.** HDF5 makes one call
   at a time per process, and the network waits and the decompression happened inside it: more threads were not
   faster, more processes were.
