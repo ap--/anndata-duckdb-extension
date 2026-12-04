@@ -164,12 +164,14 @@ with several concurrent range requests. These settings apply to files opened aft
 | Setting | Default | |
 |---|---|---|
 | `anndata_http_block_size` | 1 MiB | Unit of fetching and caching |
-| `anndata_http_cache_size` | 64 MiB | Block cache per open file (up to 8 files stay open) |
+| `anndata_http_cache_size` | 64 MiB | Block cache per open file |
 | `anndata_http_prefetch_on_open` | 16 MiB | Fetched from the start of a file when it is opened; 0 turns it off |
 | `anndata_http_concurrency` | 8 | Range requests in flight per file |
 | `anndata_http_readahead_streams` | 4 | Sequential read streams tracked per file |
 | `anndata_http_max_readahead` | 0 (auto) | Largest read-ahead window in bytes. Auto: at least 8 MiB, or twice the measured latency × throughput × concurrency, at most half the cache |
 | `anndata_http_idle_connections` | 256 | Connections kept open to files no query is reading, for later queries; beyond them, those of the files read least recently close when a query ends. Applies at once |
+| `anndata_http_idle_cache_size` | 512 MiB | Block and extent caches kept of open files no query is reading; beyond them, those of the files read least recently are emptied when a query ends. Applies at once |
+| `anndata_max_open_files` | 64 (8 in WASM) | Files, local or remote, kept open after the queries that read them, so that later queries don't open them again. Applies at once |
 
 X's `data` and `indices` (in `anndata_scan_x_long`) are read past HDF5: their chunks are fetched concurrently
 and decoded (deflate, shuffle, Fletcher-32, LZF) by the scan's threads, so that more threads read faster,

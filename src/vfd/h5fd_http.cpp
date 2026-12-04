@@ -1142,6 +1142,25 @@ public:
 		return open_sockets_;
 	}
 
+	// Bytes of the file the block and extent caches hold
+	uint64_t CachedBytes() const {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		return cache_.GetCachedBytes() + extent_bytes_;
+	}
+
+	// Empties the block and extent caches, while nothing reads the file; later reads fetch what they need again.
+	// Returns the bytes freed.
+	uint64_t DropCaches() {
+		std::lock_guard<std::recursive_mutex> guard(mutex_);
+		auto bytes = cache_.GetCachedBytes() + extent_bytes_;
+		cache_.Clear();
+		extents_.clear();
+		extent_order_.clear();
+		extent_bytes_ = 0;
+		max_extent_size_ = 0;
+		return bytes;
+	}
+
 	// Closes the connections the client keeps for later requests (its multi handles', and its own handle's); the
 	// requests after open new ones. Only while nothing reads the file. Returns how many sockets were closed.
 	int64_t CloseIdleConnections() {
@@ -2260,6 +2279,14 @@ int64_t RemoteOpenConnections(HttpClient &client) {
 
 int64_t CloseRemoteIdleConnections(HttpClient &client) {
 	return client.CloseIdleConnections();
+}
+
+uint64_t RemoteCachedBytes(HttpClient &client) {
+	return client.CachedBytes();
+}
+
+uint64_t DropRemoteCaches(HttpClient &client) {
+	return client.DropCaches();
 }
 
 size_t RemoteExtentBudget(hid_t file) {

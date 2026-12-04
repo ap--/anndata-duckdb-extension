@@ -203,6 +203,12 @@ int64_t RemoteOpenConnections(HttpClient &client);
 // Closes the connections the client keeps for reuse, while nothing reads its file; returns how many it closed
 int64_t CloseRemoteIdleConnections(HttpClient &client);
 
+// Bytes of the file the client's block and extent caches hold
+uint64_t RemoteCachedBytes(HttpClient &client);
+
+// Empties the client's block and extent caches, while nothing reads its file; returns the bytes freed
+uint64_t DropRemoteCaches(HttpClient &client);
+
 // The bytes the extent cache of `file` (PrefetchRemoteExtents) holds before it evicts; 0 if another driver reads it.
 // Call with HDF5's lock held.
 size_t RemoteExtentBudget(hid_t file);

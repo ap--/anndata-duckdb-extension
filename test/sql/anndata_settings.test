@@ -10,6 +10,7 @@ SELECT name, value FROM duckdb_settings() WHERE name LIKE 'anndata_http_%' ORDER
 anndata_http_block_size	1048576
 anndata_http_cache_size	67108864
 anndata_http_concurrency	8
+anndata_http_idle_cache_size	536870912
 anndata_http_idle_connections	256
 anndata_http_max_readahead	0
 anndata_http_prefetch_on_open	16777216
@@ -45,6 +46,16 @@ statement error
 SET anndata_http_readahead_streams = 0;
 ----
 anndata_http_readahead_streams must be between 1 and 1024, got 0
+
+query I
+SELECT current_setting('anndata_max_open_files');
+----
+64
+
+statement error
+SET anndata_max_open_files = 0;
+----
+anndata_max_open_files must be between 1 and 65536, got 0
 
 query I
 SELECT current_setting('anndata_remote_io');

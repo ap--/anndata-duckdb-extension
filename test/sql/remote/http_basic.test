@@ -665,13 +665,13 @@ RESET threads;
 
 # A changed setting opens the file again, without the nodes of Test 25's queries
 statement ok
-SET anndata_http_readahead_streams = 2;
+SET anndata_http_cache_size = 33554432;
 
 statement ok
 SELECT count(*) FROM anndata_scan_obs('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad');
 
 statement ok
-SET VARIABLE requests_0 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+SET VARIABLE requests_0 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 33554432);
 
 query I
 SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [5]);
@@ -679,7 +679,7 @@ SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chu
 9
 
 statement ok
-SET VARIABLE requests_1 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+SET VARIABLE requests_1 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 33554432);
 
 query I
 SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h5ad', obs_idx := [5]);
@@ -687,7 +687,7 @@ SELECT count(*) FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chu
 9
 
 statement ok
-SET VARIABLE requests_2 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+SET VARIABLE requests_2 = (SELECT requests FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 33554432);
 
 query I
 SELECT (getvariable('requests_1') - getvariable('requests_0')) - (getvariable('requests_2') - getvariable('requests_1')) >= 6;
@@ -695,7 +695,7 @@ SELECT (getvariable('requests_1') - getvariable('requests_0')) - (getvariable('r
 true
 
 statement ok
-RESET anndata_http_readahead_streams;
+RESET anndata_http_cache_size;
 
 # =============================================================================
 # Test 27: A plan reads only the branches of the chunk indexes that hold the selected cells' chunks, and adds the
@@ -703,7 +703,7 @@ RESET anndata_http_readahead_streams;
 # =============================================================================
 
 statement ok
-SET anndata_http_readahead_streams = 3;
+SET anndata_http_cache_size = 50331648;
 
 query I
 SELECT count(*) FROM (
@@ -717,7 +717,7 @@ SELECT count(*) FROM (
 0
 
 statement ok
-SET VARIABLE index_bytes_1 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+SET VARIABLE index_bytes_1 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 50331648);
 
 query I
 SELECT count(*) FROM (
@@ -731,7 +731,7 @@ SELECT count(*) FROM (
 0
 
 statement ok
-SET VARIABLE index_bytes_2 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+SET VARIABLE index_bytes_2 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 50331648);
 
 query I
 SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_chunk_btrees_deep.h5ad'))
@@ -740,7 +740,7 @@ FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_chunk_btrees_deep.h
 true
 
 statement ok
-SET VARIABLE index_bytes_3 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad');
+SET VARIABLE index_bytes_3 = (SELECT chunk_index_bytes FROM anndata_remote_stats() WHERE url LIKE '%test_chunk_btrees_deep.h5ad' AND cache_size = 50331648);
 
 # Three cells' paths through the B-trees are a small part of them; more cells add to them
 query II
@@ -750,7 +750,7 @@ SELECT getvariable('index_bytes_1') * 4 < getvariable('index_bytes_3'),
 true	true
 
 statement ok
-RESET anndata_http_readahead_streams;
+RESET anndata_http_cache_size;
 
 # =============================================================================
 # Test 28: Listed rows read only their indptr entries past HDF5, in runs of rows close together (consecutive, a
@@ -839,6 +839,10 @@ SET anndata_http_prefetch_on_open = 0;
 statement ok
 SET anndata_http_block_size = 16384;
 
+# A cache size of its own tells this file's handle apart from the others the cache keeps open
+statement ok
+SET anndata_http_cache_size = 25165824;
+
 query II
 SELECT property, value FROM anndata_info('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
 WHERE property IN ('n_obs', 'obsm_keys', 'tables')
@@ -849,7 +853,7 @@ obsm_keys	X_pca, X_tsne, X_umap
 tables	obs, var, info, X, obsm_X_pca, obsm_X_tsne, obsm_X_umap, varm_PCs, varm_gene_loadings, layers_normalized, layers_raw_counts, obsp_connectivities, obsp_distances, varp_correlations, uns
 
 query I
-SELECT reads - cache_hit_reads <= 4 FROM anndata_remote_stats() WHERE url LIKE '%test_comprehensive.h5ad';
+SELECT reads - cache_hit_reads <= 4 FROM anndata_remote_stats() WHERE url LIKE '%test_comprehensive.h5ad' AND cache_size = 25165824;
 ----
 true
 
@@ -858,6 +862,9 @@ RESET anndata_http_prefetch_on_open;
 
 statement ok
 RESET anndata_http_block_size;
+
+statement ok
+RESET anndata_http_cache_size;
 
 # =============================================================================
 # Test 31: An obs scan prefetches a remote string column's heap collections only up to its budget, the first rows'
@@ -939,3 +946,67 @@ RESET anndata_http_idle_connections;
 
 statement ok
 RESET threads;
+
+# =============================================================================
+# Test 33: The file cache lists each file once, however often queries open it, and keeps anndata_max_open_files of
+# them open: A, B, A, A, C with room for three keeps all three (listing A once per open pushed B out)
+# =============================================================================
+
+statement ok
+SET anndata_max_open_files = 3;
+
+foreach file test_large_sparse test_chunk_btrees_deep test_large_sparse test_large_sparse test_chunk_btrees_wide
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/{file}.h5ad', obs_idx := [1, 2]);
+----
+true
+
+endloop
+
+query I
+SELECT count(*) FROM anndata_remote_stats()
+WHERE url LIKE '%test_large_sparse.h5ad' OR url LIKE '%test_chunk_btrees_deep.h5ad' OR url LIKE '%test_chunk_btrees_wide.h5ad';
+----
+3
+
+statement ok
+RESET anndata_max_open_files;
+
+# =============================================================================
+# Test 34: The files no query reads keep their block and extent caches up to anndata_http_idle_cache_size; beyond,
+# those of the least recently read files are emptied when a query ends
+# =============================================================================
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [3]);
+----
+true
+
+query I
+SELECT max(cached_bytes) > 0 FROM anndata_remote_stats() WHERE url LIKE '%test_large_sparse.h5ad';
+----
+true
+
+statement ok
+SET anndata_http_idle_cache_size = 0;
+
+query I
+SELECT count(*) > 0 FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [4]);
+----
+true
+
+query I
+SELECT sum(cached_bytes) FROM anndata_remote_stats() WHERE url LIKE '%test_large_sparse.h5ad';
+----
+0
+
+# ... and the next query reads what it needs again
+query I
+SELECT count(*) = (SELECT count(*) FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', obs_idx := [5, 6]))
+FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', obs_idx := [5, 6]);
+----
+true
+
+statement ok
+RESET anndata_http_idle_cache_size;

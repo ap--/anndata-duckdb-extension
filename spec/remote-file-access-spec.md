@@ -590,6 +590,16 @@ cleaned up and their own handle replaced by a copy without its connection (`curl
 of every idle file. After 4,857 scattered cells of a 36 GB file with 4 threads and a concurrency of 32, one file
 held 115 sockets.
 
+### Open files
+
+`H5FileCache` keeps `anndata_max_open_files` files open after their readers are done (64; 8 in WASM, where each
+file read through DuckDB's file system keeps a 32 MiB cache), most recently used first, each listed once: every
+open moves the file to the front. It used to add it again instead, so that a query opening a file for its bind and
+its scan took two of 8 places, and a query over 12 files opened each about four times. The same release pass as
+for connections empties the block and extent caches of the least recently used idle files while those caches
+hold more than `anndata_http_idle_cache_size` (512 MiB, as much as 8 files at the default cache size held), so
+that more open files don't mean more memory.
+
 ### Retries and read errors
 
 Every range request (and the HEAD at open) is retried when a later attempt can succeed: curl transport errors

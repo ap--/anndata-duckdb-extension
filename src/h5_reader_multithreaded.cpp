@@ -52,6 +52,7 @@ H5ReaderMultithreaded::H5ReaderMultithreaded(const std::string &file_path,
 	log_context = remote_config ? remote_config->context : nullptr;
 	if (remote_config) {
 		max_idle_connections = remote_config->idle_connections;
+		max_idle_cache = remote_config->idle_cache_size;
 	}
 	is_remote = file_path.rfind("http://", 0) == 0 || file_path.rfind("https://", 0) == 0 ||
 	            file_path.rfind("s3://", 0) == 0 || file_path.rfind("s3a://", 0) == 0;
@@ -78,7 +79,7 @@ H5ReaderMultithreaded::~H5ReaderMultithreaded() {
 	// The file is closed when its last reference is released, by the file cache
 	file_handle.reset();
 	if (open_file) {
-		H5FileCache::Release(open_file, max_idle_connections);
+		H5FileCache::Release(open_file, max_idle_connections, max_idle_cache);
 	}
 }
 

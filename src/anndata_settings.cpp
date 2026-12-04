@@ -47,6 +47,14 @@ const SizeSetting SIZE_SETTINGS[] = {
      "Connections the anndata extension keeps open to remote .h5ad files that no query is reading, for later "
      "queries to reuse; beyond them, those of the files read least recently are closed when a query ends.",
      &H5FileCache::RemoteConfig::idle_connections, 0, 65536},
+    {"anndata_http_idle_cache_size",
+     "Bytes of block and extent caches the anndata extension keeps of open remote .h5ad files that no query is "
+     "reading; beyond them, those of the files read least recently are emptied when a query ends.",
+     &H5FileCache::RemoteConfig::idle_cache_size, 0, 1024 * GIB},
+    {"anndata_max_open_files",
+     "The .h5ad files the anndata extension keeps open after the queries that read them, for later queries; "
+     "beyond them, the files read least recently are closed.",
+     &H5FileCache::RemoteConfig::max_open_files, 1, 65536},
 };
 
 template <idx_t INDEX>
@@ -62,9 +70,10 @@ void ValidateSizeSetting(ClientContext &context, SetScope scope, Value &paramete
 	}
 }
 
-const set_option_callback_t SIZE_VALIDATORS[] = {ValidateSizeSetting<0>, ValidateSizeSetting<1>, ValidateSizeSetting<2>,
-                                                 ValidateSizeSetting<3>, ValidateSizeSetting<4>, ValidateSizeSetting<5>,
-                                                 ValidateSizeSetting<6>};
+const set_option_callback_t SIZE_VALIDATORS[] = {
+    ValidateSizeSetting<0>, ValidateSizeSetting<1>, ValidateSizeSetting<2>,
+    ValidateSizeSetting<3>, ValidateSizeSetting<4>, ValidateSizeSetting<5>,
+    ValidateSizeSetting<6>, ValidateSizeSetting<7>, ValidateSizeSetting<8>};
 
 static_assert(sizeof(SIZE_SETTINGS) / sizeof(SIZE_SETTINGS[0]) == sizeof(SIZE_VALIDATORS) / sizeof(SIZE_VALIDATORS[0]),
               "one validator per size setting");

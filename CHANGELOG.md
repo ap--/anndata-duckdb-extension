@@ -163,6 +163,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only `wasm_eh` is built, load-tested and published.
 
 ### Fixed
+- **Only a few files stayed open between queries, so multi-file reads opened each file again and again.** The
+  file cache kept 8 files, and added a file again on every open instead of moving it to the front, so a query that
+  opened a file for its bind and its scan took two places: other files were closed and opened again, a HEAD
+  request and a 16 MB prefetch each time. Each file is now listed once, and `anndata_max_open_files` (64; 8 in
+  WASM) are kept open. `anndata_http_idle_cache_size` (512 MiB) bounds the block and extent caches of the open
+  files no query reads, emptying the least recently read ones' first. `anndata_info` of 12 CELLxGENE files, their
+  obs, then `anndata_info` again, from Europe: 58 opens (HEAD requests) and 307 s → 12 opens and 68 s.
 - **Open remote files kept every connection they had opened.** Each file's curl handles kept their connections
   for reuse with no bound once their transfers were done: up to 512 after an extent prefetch at
   `anndata_http_concurrency = 32`, ~100 after a scan with 4 threads, until the file closed. With eight files
