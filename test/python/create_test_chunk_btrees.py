@@ -2,8 +2,9 @@
 """
 Create test files whose chunk indexes (v1 B-trees) take unusual shapes, for reading them past HDF5
 (H5ReadChunkIndexes in src/h5_format.cpp). Both hold the same CSR matrix in X (n_obs=300, n_vars=50, ~3,000 nonzeros,
-gzip chunks of 8 elements, so ~381 chunks per array) and in layers/corrupt, whose data has Fletcher-32 checksums and
-one byte of its last chunk flipped (only a read that found that chunk in the index reports it):
+gzip chunks of 8 elements, so ~381 chunks per array, and indptr in chunks of 16) and in layers/corrupt, whose data
+has Fletcher-32 checksums and one byte of its last chunk flipped (only a read that found that chunk in the index
+reports it):
 
   test_chunk_btrees_deep.h5ad  B-tree nodes of at most 4 entries (istore_k = 2): 6 levels, read a level at a time
   test_chunk_btrees_wide.h5ad  B-tree nodes of up to 512 entries (istore_k = 256): one node of ~12 KB, more than
@@ -63,7 +64,7 @@ def write_csr(parent, name, indptr, indices, data, fletcher32):
     g.attrs["encoding-type"] = "csr_matrix"
     g.attrs["encoding-version"] = "0.1.0"
     g.attrs["shape"] = np.array([N_OBS, N_VAR])
-    g.create_dataset("indptr", data=indptr)
+    g.create_dataset("indptr", data=indptr, chunks=(16,), compression="gzip")
     # Written a chunk at a time, as a writer appending rows would, so that the B-tree splits as it grows
     for key, values in (("indices", indices), ("data", data)):
         d = g.create_dataset(

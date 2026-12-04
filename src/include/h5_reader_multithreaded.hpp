@@ -318,8 +318,15 @@ public:
 	// threads read the matrix.
 	void PlanSparseArrays(MatrixLayout &layout, const H5ElementRanges *elements = nullptr);
 
-	// indptr[start, start + count) of a sparse matrix, as int64
-	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result);
+	// indptr[start, start + count) of a sparse matrix, as int64: with `past_hdf5`, read past HDF5 where its storage
+	// allows (remotely with only that part of its chunk index), else through HDF5
+	void ReadIndptr(const MatrixLayout &layout, idx_t start, idx_t count, std::vector<int64_t> &result,
+	                bool past_hdf5 = false);
+	// The elements [indptr[row], indptr[row + 1]) of the listed rows (sorted, unique) of a CSR matrix, read past
+	// HDF5: only the parts of indptr, and remotely of its chunk index, that hold them. False if HDF5 must read
+	// indptr (ReadIndptr).
+	bool ReadIndptrRows(const MatrixLayout &layout, const std::vector<idx_t> &rows,
+	                    std::vector<std::pair<idx_t, idx_t>> &elements);
 
 	// Elements [lo, hi) of a sparse matrix: their column (CSR) or row (CSC) indices, and their values as
 	// layout.value_type (values holds hi - lo values of that type). With planned arrays, past HDF5, from `fetched`
@@ -359,6 +366,9 @@ private:
 	std::shared_ptr<H5RawSource> raw_source;
 	bool raw_source_made = false;
 	H5RawSource *RawSource();
+	// A plan of a sparse matrix's indptr for reads past HDF5 of the elements `wanted` (sorted, not overlapping;
+	// remotely only their part of its chunk index is read), or null if HDF5 must read it
+	std::shared_ptr<H5ArrayPlan> PlanIndptr(const MatrixLayout &layout, const H5ElementRanges &wanted);
 	// Chunk indexes of datasets of a remote file, read past HDF5 a B-tree level at a time; found is false where they
 	// could not be read so (contiguous storage, or another index). With `layouts`, also each dataset's layout message
 	// (Kind::UNSUPPORTED if unread). Without `source`, the nodes stay in the HTTP driver's extent cache, for HDF5's

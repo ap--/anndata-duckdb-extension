@@ -751,3 +751,40 @@ true	true
 
 statement ok
 RESET anndata_http_readahead_streams;
+
+# =============================================================================
+# Test 28: Listed rows read only their indptr entries past HDF5, in runs of rows close together (consecutive, a
+# row apart, isolated, the last row); CSC and row ranges read indptr past HDF5 whole
+# =============================================================================
+
+statement ok
+SET threads = 4;
+
+foreach matrix X layers/counts_csc
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999]))
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999])
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}', obs_idx := [0, 1, 2, 4, 6, 7, 1000, 2998, 2999]))
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700)
+    UNION ALL
+    (SELECT * FROM anndata_scan_x_long('test/data/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700
+     EXCEPT ALL SELECT * FROM anndata_scan_x_long('${ANNDATA_TEST_HTTP_ENDPOINT}/test_large_sparse.h5ad', matrix := '{matrix}') WHERE obs_idx BETWEEN 1500 AND 1700)
+);
+----
+0
+
+endloop
+
+statement ok
+RESET threads;

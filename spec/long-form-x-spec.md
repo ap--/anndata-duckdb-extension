@@ -107,7 +107,7 @@ Each file is planned into **units**: contiguous element ranges that one thread r
 
 | Format | Majors | Units |
 |---|---|---|
-| CSR | selected rows | read indptr once for `[first, last + 1]` of the selection; consecutive rows join a unit while the gap of unselected elements is ≤ `MAX_GAP_ELEMENTS` (64K) and the unit ≤ `TARGET_UNIT_ELEMENTS` (512K) |
+| CSR | selected rows | listed rows: only their indptr entries, past HDF5 in runs of rows at most one apart (`ReadIndptrRows`; through HDF5, `[first, last + 1]` of the selection); a row range: indptr once for it. Consecutive rows join a unit while the gap of unselected elements is ≤ `MAX_GAP_ELEMENTS` (64K) and the unit ≤ `TARGET_UNIT_ELEMENTS` (512K) |
 | dense | selected rows | same, with row r at elements `[r·n_var, (r+1)·n_var)`; whole row blocks are read |
 | CSC | columns | whole indptr, units of ~512K elements; rows are scattered through every column, so a selection is a membership test while emitting |
 
@@ -184,6 +184,10 @@ fast. Now HDF5 only plans, and the threads read the data:
   unbounded), and the plans record those element ranges (`H5ArrayPlan::indexed`), outside which a read is an
   internal error rather than zeros. One MSSM_Cohort cell's plan reads 11.8 KB of index, not its ~50,000 nodes.
   A file without selected rows isn't planned. CSC plans stay whole, since every column holds selected rows.
+- **indptr** is read past HDF5 the same way (`PlanIndptr`), when the chunk reader is on: listed CSR rows read only
+  the runs of indptr entries they need, and remotely only those runs' part of its chunk index; row ranges and CSC
+  read their span. Through HDF5, MSSM_Cohort's 4,857 scattered cells read 4.1M entries (33 MB) a B-tree node and
+  a chunk per round trip.
 - **Fetch** without the lock: locally with positional reads (DuckDB's local file system), remotely with the HTTP
   client's `FetchDirect`. It takes a curl multi handle from a pool, so that its connections stay warm, and runs
   the transfers without the client's lock, so that threads' fetches overlap. Ranges merge across 64 KiB gaps and

@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **`anndata_scan_x_long` reads only the selected rows' `indptr` entries, past HDF5.** It read every entry from
+  the first selected row to the last through HDF5, which for a remote file walks the chunk index a node per round
+  trip: 4.1M entries for 4,857 scattered cells of MSSM_Cohort. Listed rows now read runs of rows at most one
+  apart, with only their part of the chunk index; row ranges and CSC matrices read their span past HDF5 too.
+  `SET anndata_chunk_reader = false` reads indptr through HDF5 as before. Those 4,857 cells, a fresh query from
+  Europe: 81 s, 21K requests.
 - **A remote CSR matrix's plan reads only the chunk-index branches of the selected cells.** `anndata_scan_x_long`
   reads `indptr` first, then only the B-tree nodes that hold the chunks of the selected rows' elements, adding to
   them as later queries select other cells; a file without selected rows isn't planned at all.

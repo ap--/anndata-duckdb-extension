@@ -381,6 +381,9 @@ struct XLongFile {
 	//! indptr entries [indptr_base, indptr_base + indptr.size())
 	vector<int64_t> indptr;
 	idx_t indptr_base = 0;
+	//! Listed CSR rows whose indptr entries were read past HDF5: each position's elements [first, second), instead
+	//! of `indptr`; empty otherwise
+	vector<std::pair<idx_t, idx_t>> row_elements;
 	vector<XLongUnit> units;
 
 	bool IsCSC() const {
@@ -398,6 +401,15 @@ struct XLongFile {
 		}
 		lo = static_cast<idx_t>(indptr[major - indptr_base]);
 		hi = static_cast<idx_t>(indptr[major + 1 - indptr_base]);
+	}
+	//! The elements of the major at a selection position
+	void ElementRangeAt(idx_t pos, idx_t &lo, idx_t &hi) const {
+		if (!row_elements.empty()) {
+			lo = row_elements[pos].first;
+			hi = row_elements[pos].second;
+			return;
+		}
+		ElementRange(MajorAt(pos), lo, hi);
 	}
 	bool RowSelected(idx_t row) const {
 		return all_rows ? row >= row_lo && row < row_hi : row_selected[row];
@@ -424,7 +436,7 @@ static void BuildUnits(XLongFile &file, idx_t pos_begin, idx_t pos_end, bool mer
 	for (idx_t pos = pos_begin; pos < pos_end; pos++) {
 		idx_t major = file.MajorAt(pos);
 		idx_t lo, hi;
-		file.ElementRange(major, lo, hi);
+		file.ElementRangeAt(pos, lo, hi);
 		if (file.layout.format != MatrixLayout::Format::DENSE) {
 			CheckIndptrRange(file, major, lo, hi, previous_hi);
 		}
@@ -461,7 +473,7 @@ static vector<std::pair<idx_t, idx_t>> UnitRuns(const XLongFile &file, const XLo
 	vector<std::pair<idx_t, idx_t>> runs;
 	for (idx_t pos = unit.pos_lo; pos < unit.pos_hi; pos++) {
 		idx_t lo, hi;
-		file.ElementRange(file.MajorAt(pos), lo, hi);
+		file.ElementRangeAt(pos, lo, hi);
 		if (lo == hi) {
 			continue;
 		}
@@ -480,7 +492,7 @@ static bool SelectedElements(const XLongFile &file, idx_t pos_begin, idx_t pos_e
 	idx_t previous_hi = 0;
 	for (idx_t pos = pos_begin; pos < pos_end; pos++) {
 		idx_t lo, hi;
-		file.ElementRange(file.MajorAt(pos), lo, hi);
+		file.ElementRangeAt(pos, lo, hi);
 		if (hi < lo || lo < previous_hi || hi > file.layout.n_elements) {
 			return false;
 		}
@@ -536,10 +548,14 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 
 	switch (layout.format) {
 	case MatrixLayout::Format::CSR: {
-		idx_t first = file->all_rows ? lo : file->rows.front();
-		idx_t last = file->all_rows ? hi - 1 : file->rows.back();
-		file->indptr_base = first;
-		file->reader->ReadIndptr(layout, first, last - first + 2, file->indptr);
+		// Listed rows: only their indptr entries, past HDF5 where it can, else the span from the first to the last
+		if (file->all_rows || !use_chunk_reader ||
+		    !file->reader->ReadIndptrRows(layout, file->rows, file->row_elements)) {
+			idx_t first = file->all_rows ? lo : file->rows.front();
+			idx_t last = file->all_rows ? hi - 1 : file->rows.back();
+			file->indptr_base = first;
+			file->reader->ReadIndptr(layout, first, last - first + 2, file->indptr, use_chunk_reader);
+		}
 		idx_t pos_begin = file->all_rows ? lo : 0;
 		idx_t pos_end = file->all_rows ? hi : file->rows.size();
 		// The selected rows' elements, so that a remote plan reads only their part of the chunk indexes; none, no
@@ -563,7 +579,7 @@ static shared_ptr<XLongFile> PlanFile(ClientContext &context, const XLongBindDat
 		if (use_chunk_reader) {
 			file->reader->PlanSparseArrays(layout);
 		}
-		file->reader->ReadIndptr(layout, 0, layout.n_var + 1, file->indptr);
+		file->reader->ReadIndptr(layout, 0, layout.n_var + 1, file->indptr, use_chunk_reader);
 		if (!file->all_rows) {
 			file->row_selected.assign(layout.n_obs, false);
 			for (auto row : file->rows) {
@@ -743,7 +759,7 @@ static idx_t EmitEntries(XLongLocalState &state, int64_t *obs_out, int64_t *var_
 	while (state.pos < unit.pos_hi && count < STANDARD_VECTOR_SIZE) {
 		idx_t major = file.MajorAt(state.pos);
 		idx_t lo, hi;
-		file.ElementRange(major, lo, hi);
+		file.ElementRangeAt(state.pos, lo, hi);
 		// Where element lo of this major is in the buffers
 		idx_t base = state.compact ? state.compact_offset : lo - unit.elem_lo;
 		idx_t k = state.elem == DConstants::INVALID_INDEX ? lo : state.elem;
