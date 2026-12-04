@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Design and measurements: `spec/long-form-x-spec.md`.
 
 ### Changed
+- **`anndata_info` fetches a remote file's layout in a few concurrent rounds.** It walked obs, var, X, obsm, varm,
+  layers, obsp, varp, raw and everything nested in uns one HDF5 structure per round trip. It now prefetches the
+  object headers, group B-trees, heaps and string attributes a level of the group tree at a time (four levels,
+  at most 2048 objects) first. CELLxGENE's "Immune aging project - all cells" from Europe: 104 s → 37 s, 28 of
+  HDF5's reads missing the caches instead of 286.
 - **A miss of HDF5's metadata fetches 64 KiB, not a 1 MiB block.** The HTTP driver now tells HDF5's structures
   (object headers, B-tree nodes, local heaps, the superblock) from raw data and string heaps, and fetches a small
   extent around a structure that misses its caches; consecutive structures still read as blocks with read-ahead.

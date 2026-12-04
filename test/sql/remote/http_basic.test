@@ -826,3 +826,35 @@ true
 
 statement ok
 RESET anndata_http_prefetch_on_open;
+
+# =============================================================================
+# Test 30: anndata_info fetches a remote file's groups and their members in a few concurrent rounds first, so few
+# of HDF5's own reads miss (each miss is a round trip of its own): 3 here, 8 without (no prefetch on open, 16 KiB
+# blocks, so that the file isn't cached whole)
+# =============================================================================
+
+statement ok
+SET anndata_http_prefetch_on_open = 0;
+
+statement ok
+SET anndata_http_block_size = 16384;
+
+query II
+SELECT property, value FROM anndata_info('${ANNDATA_TEST_HTTP_ENDPOINT}/test_comprehensive.h5ad')
+WHERE property IN ('n_obs', 'obsm_keys', 'tables')
+ORDER BY property;
+----
+n_obs	100
+obsm_keys	X_pca, X_tsne, X_umap
+tables	obs, var, info, X, obsm_X_pca, obsm_X_tsne, obsm_X_umap, varm_PCs, varm_gene_loadings, layers_normalized, layers_raw_counts, obsp_connectivities, obsp_distances, varp_correlations, uns
+
+query I
+SELECT reads - cache_hit_reads <= 4 FROM anndata_remote_stats() WHERE url LIKE '%test_comprehensive.h5ad';
+----
+true
+
+statement ok
+RESET anndata_http_prefetch_on_open;
+
+statement ok
+RESET anndata_http_block_size;

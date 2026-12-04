@@ -128,6 +128,12 @@ public:
 	idx_t PrefetchFrameRows(const std::vector<FrameColumn *> &columns, const idx_t *rows, idx_t row_count,
 	                        idx_t rows_hi, idx_t row_lo, idx_t row_min_hi, idx_t row_max_hi, idx_t max_bytes);
 
+	//! Remote files: fetches the object headers of the objects in the group at `root`, down to `levels` below it, a
+	//! level per round of concurrent requests (at most max_objects of them), with the B-tree nodes, heaps and
+	//! string attributes HDF5 reads to find and describe them: before reads that walk the tree (anndata_info),
+	//! which HDF5 would otherwise make a structure per round trip
+	void PrefetchGroupTree(const std::string &root, idx_t levels, idx_t max_objects);
+
 	// Read data
 	void ReadObsColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);
 	void ReadVarColumn(const std::string &column_name, Vector &result, idx_t offset, idx_t count);

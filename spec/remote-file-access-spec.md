@@ -518,6 +518,13 @@ B-tree levels hold hundreds of nodes). Everything here only prefetches: a
 structure the parser does not know (dense fractal-heap groups, say) is skipped, and HDF5 still reads and checks
 everything itself, now mostly from memory.
 
+`anndata_info` walks the whole file's layout: the root's groups, obs/var index datasets, X and raw/X, obsm,
+varm, layers, obsp, varp, raw/var and every entry nested in uns. `PrefetchGroupTree` repeats the steps above a
+level at a time from the root, each level's members becoming the next level's groups (a dataset has none), down
+to four levels below the root and at most 2048 objects. On CELLxGENE's 12.7 GB "Immune aging project - all
+cells", HDF5's reads that missed the caches, each a round trip, went from 286 of 684 to 28 of 3262, and the call
+from 104 s to 37 s from Europe (77 s in AWS us-east-1 before either change).
+
 Extents may overlap: ranges merged across a gap in one prefetch can span smaller extents of an earlier one, so a
 lookup considers every extent that starts within the largest extent's size before the offset, not just the last
 one starting before it. Eviction is least recently used, a hit or a prefetch that finds an extent counting as a

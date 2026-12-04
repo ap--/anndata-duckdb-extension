@@ -162,6 +162,41 @@ void H5ReaderMultithreaded::PrefetchMemberHeaders(const std::vector<std::string>
 	}
 }
 
+void H5ReaderMultithreaded::PrefetchGroupTree(const std::string &root, idx_t levels, idx_t max_objects) {
+	if (!is_remote) {
+		return;
+	}
+	auto h5_lock = Lock();
+	try {
+		H5RawReader reader(*file_handle);
+		if (!reader.Valid()) {
+			return;
+		}
+		auto address = H5ObjectHeaderAddress(*file_handle, root);
+		if (address == HADDR_UNDEF) {
+			return;
+		}
+		// Each level's objects: the members of the previous level's (a dataset has none)
+		std::vector<uint64_t> level {address};
+		std::unordered_set<uint64_t> seen {address};
+		for (idx_t depth = 0; depth < levels && !level.empty() && seen.size() < max_objects; depth++) {
+			auto members = H5PrefetchGroupMembers(reader, level);
+			std::vector<uint64_t> next;
+			for (auto &group : members) {
+				for (auto member : group) {
+					if (seen.size() < max_objects && seen.insert(member).second) {
+						next.push_back(member);
+					}
+				}
+			}
+			level = std::move(next);
+		}
+	} catch (const std::exception &) {
+		// Only an optimization: HDF5 reads whatever is missing itself
+		ClearRemoteReadError();
+	}
+}
+
 // Helper method to get cached categories for a categorical column
 // This avoids re-reading categories from HDF5 for every chunk
 const H5ReaderMultithreaded::CategoricalCache &
